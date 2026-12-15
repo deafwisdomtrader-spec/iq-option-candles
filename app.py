@@ -5971,6 +5971,183 @@ def resultado_sinal(par):
 
 
 # ============================================================
+# RESULTADO EM M5 / M15 (Lista de Sinais) — 14/12/2026
+# ============================================================
+#
+# Mesma conta da rota /resultado (entrada, G1, G2), mas com velas
+# de 5 ou 15 minutos. É só conferência:
+#   - NÃO grava no histórico (o aprendizado é do M1);
+#   - NÃO manda nada para o Telegram;
+#   - NÃO entra no anti-loss.
+# O painel chama: /resultado-tf/<par>?inicio=UNIX&sinal=CALL|PUT&tf=5|15
+# ============================================================
+
+@app.get("/resultado-tf/<par>")
+def resultado_sinal_tf(par):
+
+    par = par.strip().upper()
+
+    try:
+        minutos = int(request.args.get("tf", "5"))
+    except (TypeError, ValueError):
+        minutos = 0
+
+    if minutos not in (5, 15):
+        return jsonify({"erro": "tf deve ser 5 ou 15"}), 400
+
+    tf = TFS_PERMITIDOS[minutos]
+
+    try:
+        inicio_candle = int(request.args.get("inicio", 0))
+    except (TypeError, ValueError):
+        inicio_candle = 0
+
+    sinal = request.args.get("sinal", "").strip().upper()
+
+    if inicio_candle <= 0 or sinal not in ("CALL", "PUT") or inicio_candle % tf != 0:
+        return jsonify({
+            "erro": "parametros invalidos",
+            "esperado": "?inicio=UNIX (abertura da vela M" + str(minutos) + ")&sinal=CALL|PUT&tf=" + str(minutos),
+        }), 400
+
+    if par not in (PARES + PARES_FOREX + PARES_ACOES):
+        return jsonify({"erro": "par desconhecido", "par": par}), 400
+
+    # Espera a vela de entrada fechar.
+    if time.time() < inicio_candle + tf + FOLGA_FECHAMENTO:
+        return jsonify({
+            "par": par,
+            "status": "AGUARDANDO",
+            "mensagem": "vela ainda nao fechou",
+            "timeframe": "M" + str(minutos),
+        })
+
+    try:
+        iq = conectar_com_timeout()
+        idade_velas = int((time.time() - inicio_candle) / tf)
+        velas_necessarias = max(10, min(CANDLE_COUNT, idade_velas + 5))
+        candles = buscar_candles_com_timeout(
+            iq,
+            par,
+            velas_necessarias,
+            timeout_segundos=8,
+            tf=tf,
+        )
+    except Exception as erro:
+        invalidar_conexao()
+        # 200 com INDISPONIVEL, igual à rota do M1: o painel passa
+        # para o próximo pendente e tenta de novo depois.
+        return jsonify({
+            "par": par,
+            "status": "INDISPONIVEL",
+            "mensagem": str(erro)[:120],
+            "timeframe": "M" + str(minutos),
+        }), 200
+
+    por_inicio = {c.get("from"): c for c in (candles or [])}
+
+    alvo = por_inicio.get(inicio_candle)
+
+    if alvo is None:
+        return jsonify({
+            "par": par,
+            "status": "NAO_ENCONTRADO",
+            "mensagem": "vela fora do historico disponivel",
+            "timeframe": "M" + str(minutos),
+        })
+
+    abertura = alvo["open"]
+
+    def fechou(vela):
+        return time.time() >= vela["from"] + tf + FOLGA_FECHAMENTO
+
+    def comparar(abre, fecha):
+        if fecha > abre:
+            direcao = "ALTA"
+        elif fecha < abre:
+            direcao = "BAIXA"
+        else:
+            return "EMPATE"
+        if (sinal == "CALL" and direcao == "ALTA") or (sinal == "PUT" and direcao == "BAIXA"):
+            return "WIN"
+        return "LOSS"
+
+    # m1/m2/m3: a MESMA entrada fechando 1, 2 ou 3 velas depois.
+    def avaliar(velas):
+        ultimo = por_inicio.get(inicio_candle + (velas - 1) * tf)
+        if ultimo is None or not fechou(ultimo):
+            return None
+        return comparar(abertura, ultimo["close"])
+
+    # G1/G2: entrada NOVA na vela seguinte (abertura dela contra o fechamento dela).
+    def avaliar_gale(velas_depois):
+        vela = por_inicio.get(inicio_candle + velas_depois * tf)
+        if vela is None or not fechou(vela):
+            return None
+        return comparar(vela["open"], vela["close"])
+
+    m1 = avaliar(1)
+    m2 = avaliar(2)
+    m3 = avaliar(3)
+    g1 = avaliar_gale(1)
+    g2 = avaliar_gale(2)
+
+    resultado_final = None
+    etapa_final = 0
+    sem_confirmacao = False
+
+    if m1 == "WIN":
+        resultado_final, etapa_final = "WIN", 0
+    elif m1 == "EMPATE":
+        resultado_final, etapa_final = "EMPATE", 0
+    elif m1 == "LOSS":
+        if g1 == "WIN":
+            resultado_final, etapa_final = "WIN", 1
+        elif g1 == "EMPATE":
+            resultado_final, etapa_final = "EMPATE", 1
+        elif g1 == "LOSS":
+            if g2 == "WIN":
+                resultado_final, etapa_final = "WIN", 2
+            elif g2 == "EMPATE":
+                resultado_final, etapa_final = "EMPATE", 2
+            elif g2 == "LOSS":
+                resultado_final, etapa_final = "LOSS", 2
+
+    # Válvula de segurança (igual ao M1, na escala do tempo escolhido):
+    # passou o tempo das 3 velas + 15 min e a vela do gale não veio ->
+    # fecha SEM inventar resultado.
+    if (
+        m1 in ("WIN", "LOSS", "EMPATE")
+        and resultado_final is None
+        and time.time() - inicio_candle > 3 * tf + 900
+    ):
+        sem_confirmacao = True
+
+    return jsonify({
+        "par": par,
+        "sinal": sinal,
+        "timeframe": "M" + str(minutos),
+        "status": m1 or "AGUARDANDO",
+        "m1": m1,
+        "m2": m2,
+        "m3": m3,
+        "abertura": abertura,
+        "fechamento": alvo["close"],
+        "maxima": alvo["high"],
+        "minima": alvo["low"],
+        "candle_de": alvo["from"],
+        "candle_ate": alvo["to"],
+        "inicio": inicio_candle,
+        "historico_gravado": False,
+        "g1": g1,
+        "g2": g2,
+        "final": resultado_final,
+        "etapa": etapa_final,
+        "sem_confirmacao": sem_confirmacao,
+    })
+
+
+# ============================================================
 # UM PAR
 # ============================================================
 
@@ -6345,6 +6522,11 @@ def analise_tf():
 
     tf = TFS_PERMITIDOS[minutos]
 
+    # Lista de Sinais M5/M15 (alinhar=1): a entrada é na ABERTURA da
+    # próxima vela do tempo escolhido (M5: 10:05, 10:10...; M15: 10:15,
+    # 10:30...). Sem alinhar, continua como antes (próximo minuto).
+    alinhar = request.args.get("alinhar", "") == "1"
+
     mercado = request.args.get("mercado", "otc").strip().lower()
 
     if mercado == "forex":
@@ -6402,7 +6584,10 @@ def analise_tf():
             analise = analisar_sinal(dados, par=None, tf=tf)
 
             if analise.get("sinal") in ("CALL", "PUT"):
-                entrada_em = (int(time.time()) // 60 + 1) * 60
+                if alinhar:
+                    entrada_em = (int(time.time()) // tf + 1) * tf
+                else:
+                    entrada_em = (int(time.time()) // 60 + 1) * 60
                 analise["entrada_em"] = entrada_em
                 analise["entrada"] = datetime.fromtimestamp(
                     entrada_em, tz=FUSO_BR
