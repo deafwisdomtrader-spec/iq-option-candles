@@ -6178,9 +6178,9 @@ def resultado_sinal(par):
                 gravado_sc = False
             if gravado_sc:
                 print("RESULTADO:", par, inicio_candle, "sem vela do gale — fechado sem confirmação")
-                if foi_avisado_telegram(par, inicio_candle, sinal):
+                if not RESULTADO_POR_HORA and foi_avisado_telegram(par, inicio_candle, sinal):
                     try:
-                        hora_sc = datetime.fromtimestamp(int(inicio_candle), tz=FUSO_BR).strftime("%H:%M")
+                        hora_sc =datetime.fromtimestamp(int(inicio_candle), tz=FUSO_BR).strftime("%H:%M")
                         enviar_telegram_foto(
                             None,
                             f"⚠️ <b>RESULTADO SEM CONFIRMAÇÃO</b> · {nome_bonito(par)}\n"
@@ -6245,7 +6245,12 @@ def resultado_sinal(par):
                             resultado_final,
                             etapa_final,
                         )
-                        enviar_telegram_foto(imagem, caption)
+                        # Com RESULTADO_POR_HORA ligado, o VIP não recebe
+                        # o resultado de cada sinal: recebe a imagem da
+                        # hora (enviar_resumo_hora). A imagem/caption
+                        # continuam montadas porque o grátis usa.
+                        if not RESULTADO_POR_HORA:
+                            enviar_telegram_foto(imagem, caption)
 
                         # 3º LOSS do dia (6º, 9º...): aviso da pausa de 15 min.
                         if resultado_final == "LOSS":
@@ -8949,6 +8954,297 @@ def enviar_relatorio_sessao():
 
 
 # ============================================================
+# RESUMO DE CADA HORA (IMAGEM WIN x LOSS)
+# ============================================================
+#
+# Em vez de mandar o resultado de cada sinal no grupo VIP, manda UMA
+# imagem por hora:
+#
+#     RESULTADO DA HORA
+#     06:00 até 07:00
+#     WIN 60  x  10 LOSS
+#
+# Conta o robô e o MT4 juntos, só o que FOI AO GRUPO, com o gale já
+# considerado (WIN no G1/G2 conta como WIN).
+#
+# O grupo grátis NÃO muda: continua com o resultado de cada sinal da
+# lista e o resumo da lista.
+#
+# Hora sem nenhum resultado não manda nada.
+#
+# Para voltar ao resultado de cada sinal: RESULTADO_POR_HORA=0 no Render.
+
+RESULTADO_POR_HORA = os.getenv("RESULTADO_POR_HORA", "1") != "0"
+
+# Espera depois que a hora fecha: o sinal das 06:58 ainda está no
+# G1/G2 às 07:00. Espera 5 min; se ainda tiver sinal sem resultado,
+# espera até 25 min. Passou disso, manda com o que tem.
+RESUMO_HORA_ESPERA_SEG = 300
+RESUMO_HORA_ESPERA_MAX_SEG = 1500
+
+
+def _hora_recem_fechada(agora=None):
+    """(inicio, fim, chave) da última hora cheia que já fechou."""
+
+    agora = agora or datetime.now(tz=FUSO_BR)
+    fim = agora.replace(minute=0, second=0, microsecond=0)
+    inicio = fim - timedelta(hours=1)
+    chave = "hora|" + inicio.strftime("%Y-%m-%d %H")
+    return int(inicio.timestamp()), int(fim.timestamp()), chave
+
+
+def _contar_resultados_hora(inicio, fim):
+    """Soma robô + MT4 da janela. Devolve dict com win, loss,
+    empate e pendentes (foram ao grupo e ainda sem resultado)."""
+
+    conta = {"WIN": 0, "LOSS": 0, "EMPATE": 0, "pendentes": 0}
+
+    if not _DB_PRONTO:
+        return conta
+
+    consultas = [
+        # Robô Python
+        (
+            "SELECT resultado_final AS r, COUNT(*) AS n FROM historico_sinais "
+            " WHERE entrada_em >= ? AND entrada_em < ? AND avisado_tg = 1 "
+            "   AND resultado_final IN ('WIN', 'LOSS', 'EMPATE') "
+            " GROUP BY resultado_final",
+            "SELECT COUNT(*) AS n FROM historico_sinais "
+            " WHERE entrada_em >= ? AND entrada_em < ? AND avisado_tg = 1 "
+            "   AND resultado_final IS NULL AND resultado IS NULL",
+        ),
+        # MT4 (só o que foi ao grupo do robô)
+        (
+            "SELECT resultado_final AS r, COUNT(*) AS n FROM mt4_sinais "
+            " WHERE entrada_em >= ? AND entrada_em < ? AND avisado = 1 "
+            "   AND no_grupo_robo = 1 "
+            "   AND resultado_final IN ('WIN', 'LOSS', 'EMPATE') "
+            " GROUP BY resultado_final",
+            "SELECT COUNT(*) AS n FROM mt4_sinais "
+            " WHERE entrada_em >= ? AND entrada_em < ? AND avisado = 1 "
+            "   AND no_grupo_robo = 1 AND resultado_final IS NULL",
+        ),
+    ]
+
+    for sql_res, sql_pend in consultas:
+        try:
+            with _db_lock:
+                conexao = _conectar_db()
+                try:
+                    for linha in conexao.execute(sql_res, (int(inicio), int(fim))).fetchall():
+                        conta[linha["r"]] += int(linha["n"] or 0)
+                    p = conexao.execute(sql_pend, (int(inicio), int(fim))).fetchone()
+                    conta["pendentes"] += int(p["n"] or 0) if p else 0
+                finally:
+                    conexao.close()
+        except Exception as erro:
+            print("RESUMO HORA: erro ao contar —", str(erro)[:120])
+
+    return conta
+
+
+def _fonte_resumo(tamanho):
+    """Fonte com acento. Tenta a DejaVu do servidor; senão a do Pillow."""
+
+    from PIL import ImageFont
+
+    for caminho in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+        "DejaVuSans-Bold.ttf",
+    ):
+        try:
+            return ImageFont.truetype(caminho, tamanho)
+        except Exception:
+            pass
+    try:
+        return ImageFont.load_default(size=tamanho)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _desenhar_resumo_hora(texto_hora, win, loss, empate):
+    """PNG em memória (BytesIO) ou None se o Pillow não estiver instalado."""
+
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageDraw, ImageFilter
+    except Exception:
+        return None
+
+    try:
+        L, A = 1000, 640
+        img = Image.new("RGBA", (L, A), (0, 0, 0, 255))
+        d = ImageDraw.Draw(img)
+
+        def gradiente(w, h, c1, c2):
+            """Degradê de cima (c1) para baixo (c2)."""
+            g = Image.new("RGBA", (w, h))
+            gd = ImageDraw.Draw(g)
+            for y in range(h):
+                t = y / max(1, h - 1)
+                gd.line([(0, y), (w, y)], fill=tuple(int(c1[k] + (c2[k] - c1[k]) * t) for k in range(3)) + (255,))
+            return g
+
+        def sombra(caixa, raio, desloc=(6, 14), forca=170, borrao=12):
+            """Sombra borrada embaixo da caixa: dá o efeito de 'saltar'."""
+            s = Image.new("RGBA", (L, A), (0, 0, 0, 0))
+            x0, y0, x1, y1 = caixa
+            ImageDraw.Draw(s).rounded_rectangle(
+                (x0 + desloc[0], y0 + desloc[1], x1 + desloc[0], y1 + desloc[1]),
+                radius=raio, fill=(0, 0, 0, forca))
+            img.alpha_composite(s.filter(ImageFilter.GaussianBlur(borrao)))
+
+        def caixa3d(caixa, raio, c1, c2, borda, brilho=40, com_sombra=True):
+            """Caixa com sombra, degradê, brilho em cima e borda clara."""
+            x0, y0, x1, y1 = caixa
+            w, h = x1 - x0, y1 - y0
+            if com_sombra:
+                sombra(caixa, raio)
+            mascara = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(mascara).rounded_rectangle((0, 0, w - 1, h - 1), radius=raio, fill=255)
+            img.paste(gradiente(w, h, c1, c2), (x0, y0), mascara)
+            # brilho de vidro na metade de cima
+            vidro = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            ImageDraw.Draw(vidro).rounded_rectangle(
+                (5, 5, w - 6, h // 2), radius=max(4, raio - 5), fill=(255, 255, 255, brilho))
+            img.alpha_composite(vidro, (x0, y0))
+            d.rounded_rectangle(caixa, radius=raio, outline=borda, width=4)
+
+        def texto3d(texto, y, fonte, cor, cor_lado, prof=5, x0=0, x1=L):
+            """Texto com 'espessura': várias cópias escuras deslocadas
+            embaixo + uma sombra preta, e o texto claro por cima."""
+            caixa = d.textbbox((0, 0), texto, font=fonte)
+            x = x0 + (x1 - x0 - (caixa[2] - caixa[0])) / 2 - caixa[0]
+            d.text((x + prof + 3, y + prof + 4), texto, font=fonte, fill=(4, 5, 14, 255))
+            for i in range(prof, 0, -1):
+                d.text((x + i, y + i), texto, font=fonte, fill=cor_lado)
+            d.text((x, y), texto, font=fonte, fill=cor)
+
+        # fundo em degradê + moldura
+        img.paste(gradiente(L, A, (24, 32, 72), (5, 7, 18)), (0, 0))
+        d.rounded_rectangle((14, 14, L - 14, A - 14), radius=30, outline=(70, 95, 170), width=3)
+
+        # faixa de cima em 3D
+        caixa3d((24, 22, L - 24, 128), 26, (52, 70, 140), (20, 28, 64), (95, 125, 210), brilho=30)
+
+        # logotipo DW nos dois cantos da faixa (arquivo logo_dw.png,
+        # junto do app.py). Sem o arquivo, a imagem sai sem logo.
+        try:
+            caminho_logo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_dw.png")
+            if os.path.isfile(caminho_logo):
+                logo = Image.open(caminho_logo).convert("RGBA").resize((92, 92), Image.LANCZOS)
+                for lx in (40, L - 40 - 92):
+                    sombra((lx, 29, lx + 92, 121), 46, desloc=(3, 6), forca=200, borrao=6)
+                    img.alpha_composite(logo, (lx, 29))
+        except Exception as erro:
+            print("RESUMO HORA: logo não carregou —", str(erro)[:80])
+
+        texto3d("RESULTADO DA HORA", 44, _fonte_resumo(46), (255, 210, 70), (150, 95, 0), prof=4)
+        texto3d(texto_hora, 150, _fonte_resumo(58), (255, 255, 255), (80, 95, 150), prof=5)
+
+        # caixas WIN e LOSS em 3D
+        f_rot = _fonte_resumo(44)
+        f_num = _fonte_resumo(120)
+        caixas = (
+            ((70, 250, 440, 480), (0, 205, 105), (0, 110, 55), (120, 255, 170), (0, 70, 35), "WIN", win),
+            ((560, 250, 930, 480), (235, 60, 85), (120, 15, 35), (255, 140, 155), (80, 10, 25), "LOSS", loss),
+        )
+        for caixa, c1, c2, borda, lado, rot, num in caixas:
+            caixa3d(caixa, 26, c1, c2, borda)
+            x0, y0, x1, _ = caixa
+            texto3d(rot, y0 + 20, f_rot, (255, 255, 255), lado, prof=3, x0=x0, x1=x1)
+            texto3d(str(num), y0 + 80, f_num, (255, 255, 255), lado, prof=7, x0=x0, x1=x1)
+
+        texto3d("x", 310, _fonte_resumo(80), (215, 225, 255), (60, 70, 120), prof=4)
+
+        # rodapé: % e empates
+        total = win + loss
+        pct = round(100.0 * win / total) if total else 0
+        rodape = f"Acerto: {pct}%"
+        if empate:
+            rodape += f"   ·   Empate: {empate}"
+        texto3d(rodape, 505, _fonte_resumo(40), (235, 240, 255), (60, 70, 120), prof=3)
+        texto3d("DEAF WISDOM ACADEMY", 566, _fonte_resumo(34), (70, 175, 255), (10, 60, 150), prof=3)
+
+        img = img.convert("RGB")
+        saida = BytesIO()
+        img.save(saida, format="PNG")
+        saida.name = "resultado_hora.png"
+        saida.seek(0)
+        return saida
+
+    except Exception as erro:
+        print("RESUMO HORA: erro ao desenhar —", str(erro)[:120])
+        return None
+
+
+def _enviar_resumo_hora_sync(png, legenda):
+    """Manda a imagem; se não houver imagem, manda só o texto."""
+
+    if png is not None:
+        estado, _ = _post_telegram(
+            "sendPhoto",
+            data={"chat_id": TELEGRAM_CHAT_ID, "caption": legenda, "parse_mode": "HTML"},
+            files={"photo": png},
+        )
+        if estado != FALHOU:
+            return estado
+        print("RESUMO HORA: imagem não foi — mandando em texto.")
+
+    return _enviar_telegram_texto_sync(legenda)
+
+
+def enviar_resumo_hora():
+    """Chamado a cada volta do worker. Sai UMA vez por hora (chave no banco)."""
+
+    if not RESULTADO_POR_HORA:
+        return
+
+    try:
+        inicio, fim, chave = _hora_recem_fechada()
+    except Exception:
+        return
+
+    passou = time.time() - fim
+    if passou < RESUMO_HORA_ESPERA_SEG:
+        return
+
+    conta = _contar_resultados_hora(inicio, fim)
+
+    if passou < RESUMO_HORA_ESPERA_MAX_SEG and conta["pendentes"] > 0:
+        return
+
+    win, loss, empate = conta["WIN"], conta["LOSS"], conta["EMPATE"]
+
+    # Hora sem resultado: silêncio (e a chave NÃO é marcada).
+    if win + loss + empate == 0:
+        return
+
+    if not _marcar_relatorio_enviado(chave):
+        return
+
+    h0 = datetime.fromtimestamp(inicio, tz=FUSO_BR).strftime("%H:%M")
+    h1 = datetime.fromtimestamp(fim, tz=FUSO_BR).strftime("%H:%M")
+    texto_hora = f"{h0} até {h1}"
+
+    legenda = (
+        f"📊 <b>RESULTADO {texto_hora}</b>\n"
+        f"✅ WIN <b>{win}</b>  x  <b>{loss}</b> LOSS ❌"
+        + (f"\n🤝 Empate: {empate}" if empate else "")
+    )
+
+    png = _desenhar_resumo_hora(texto_hora, win, loss, empate)
+
+    try:
+        _executor_telegram.submit(_enviar_resumo_hora_sync, png, legenda)
+        print("RESUMO HORA:", texto_hora, "WIN", win, "x", loss, "LOSS",
+              "(imagem)" if png is not None else "(texto)")
+    except Exception:
+        pass
+
+
+# ============================================================
 # LIMPEZA DIÁRIA DO BANCO
 # ============================================================
 #
@@ -9168,6 +9464,12 @@ def _loop_worker(geracao=0):
             enviar_relatorio_sessao()
         except Exception:
             pass
+
+        # Imagem WIN x LOSS da hora que fechou (1 vez por hora).
+        try:
+            enviar_resumo_hora()
+        except Exception as erro:
+            print("RESUMO HORA: erro —", str(erro)[:120])
 
         # Aviso animado na hora de cada lista do grupo grátis.
         try:

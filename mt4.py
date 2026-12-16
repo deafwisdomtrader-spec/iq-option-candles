@@ -92,6 +92,10 @@ def criar_mt4(enviar_foto, imagens, nome_bonito, chat_vip, chat_gratis, ajudante
     manda_vip = usa_grupo_robo and destino in ("vip", "ambos") and bool(chat_vip)
     manda_gratis = usa_grupo_robo and destino in ("gratis", "ambos") and bool(chat_gratis)
 
+    # RESULTADO_POR_HORA ligado (padrao): o VIP nao recebe o resultado
+    # de cada sinal; o app.py manda uma imagem WIN x LOSS por hora.
+    por_hora = (os.getenv("RESULTADO_POR_HORA") or "1").strip() != "0"
+
     # ---------------------------------------------------------
     # BANCO (com reserva na memoria se o banco falhar)
     # ---------------------------------------------------------
@@ -417,7 +421,7 @@ def criar_mt4(enviar_foto, imagens, nome_bonito, chat_vip, chat_gratis, ajudante
             if enviar_foto(img, caption, chat_id=chat_proprio):
                 enviados += 1
         else:
-            if manda_vip and enviar_foto(img, caption, chat_id=chat_vip):
+            if manda_vip and not por_hora and enviar_foto(img, caption, chat_id=chat_vip):
                 enviados += 1
             if manda_gratis:
                 # So manda se esse sinal entrou numa lista do gratis.
