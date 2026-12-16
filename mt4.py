@@ -421,7 +421,8 @@ def criar_mt4(enviar_foto, imagens, nome_bonito, chat_vip, chat_gratis, ajudante
             if enviar_foto(img, caption, chat_id=chat_proprio):
                 enviados += 1
         else:
-            if manda_vip and not por_hora and enviar_foto(img, caption, chat_id=chat_vip):
+            # Com por_hora: so o sticker (sem texto); o placar vem na imagem da hora.
+            if manda_vip and enviar_foto(img, None if por_hora else caption, chat_id=chat_vip):
                 enviados += 1
             if manda_gratis:
                 # So manda se esse sinal entrou numa lista do gratis.

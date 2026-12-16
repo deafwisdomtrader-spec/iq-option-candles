@@ -354,6 +354,11 @@ def _enviar_cartao_telegram_sync(caminho_imagem, caption, chat_id=None):
         if estado == RECUSADO:
             _enviar_telegram_photo_sync(caminho_imagem, chat_id=chat_id)
 
+    # caption None = SO O STICKER (resultado no VIP com
+    # RESULTADO_POR_HORA ligado: o texto vem na imagem da hora).
+    if caption is None:
+        return
+
     estado_texto = _enviar_telegram_texto_sync(caption, chat_id=chat_id)
 
     # ÍCONE SEM CARTÃO NÃO SERVE PARA NADA — mas só apaga quando é
@@ -6251,6 +6256,10 @@ def resultado_sinal(par):
                         # continuam montadas porque o grátis usa.
                         if not RESULTADO_POR_HORA:
                             enviar_telegram_foto(imagem, caption)
+                        else:
+                            # So o sticker (WIN / LOSS / G1 / G2 / EMPATE),
+                            # sem o texto. O placar vem na imagem da hora.
+                            enviar_telegram_foto(imagem, None)
 
                         # 3º LOSS do dia (6º, 9º...): aviso da pausa de 15 min.
                         if resultado_final == "LOSS":
