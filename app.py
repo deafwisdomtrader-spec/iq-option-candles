@@ -8997,7 +8997,9 @@ def _contar_resultados_hora(inicio, fim):
     """Soma robô + MT4 da janela. Devolve dict com win, loss,
     empate e pendentes (foram ao grupo e ainda sem resultado)."""
 
-    conta = {"WIN": 0, "LOSS": 0, "EMPATE": 0, "pendentes": 0}
+    # WIN_0 / WIN_1 / WIN_2 = WIN direto, no Gale 1, no Gale 2.
+    conta = {"WIN": 0, "LOSS": 0, "EMPATE": 0, "pendentes": 0,
+             "WIN_0": 0, "WIN_1": 0, "WIN_2": 0}
 
     if not _DB_PRONTO:
         return conta
@@ -9005,21 +9007,23 @@ def _contar_resultados_hora(inicio, fim):
     consultas = [
         # Robô Python
         (
-            "SELECT resultado_final AS r, COUNT(*) AS n FROM historico_sinais "
+            "SELECT resultado_final AS r, COALESCE(etapa_final, 0) AS e, COUNT(*) AS n "
+            "  FROM historico_sinais "
             " WHERE entrada_em >= ? AND entrada_em < ? AND avisado_tg = 1 "
             "   AND resultado_final IN ('WIN', 'LOSS', 'EMPATE') "
-            " GROUP BY resultado_final",
+            " GROUP BY resultado_final, COALESCE(etapa_final, 0)",
             "SELECT COUNT(*) AS n FROM historico_sinais "
             " WHERE entrada_em >= ? AND entrada_em < ? AND avisado_tg = 1 "
             "   AND resultado_final IS NULL AND resultado IS NULL",
         ),
         # MT4 (só o que foi ao grupo do robô)
         (
-            "SELECT resultado_final AS r, COUNT(*) AS n FROM mt4_sinais "
+            "SELECT resultado_final AS r, COALESCE(etapa, 0) AS e, COUNT(*) AS n "
+            "  FROM mt4_sinais "
             " WHERE entrada_em >= ? AND entrada_em < ? AND avisado = 1 "
             "   AND no_grupo_robo = 1 "
             "   AND resultado_final IN ('WIN', 'LOSS', 'EMPATE') "
-            " GROUP BY resultado_final",
+            " GROUP BY resultado_final, COALESCE(etapa, 0)",
             "SELECT COUNT(*) AS n FROM mt4_sinais "
             " WHERE entrada_em >= ? AND entrada_em < ? AND avisado = 1 "
             "   AND no_grupo_robo = 1 AND resultado_final IS NULL",
@@ -9032,7 +9036,11 @@ def _contar_resultados_hora(inicio, fim):
                 conexao = _conectar_db()
                 try:
                     for linha in conexao.execute(sql_res, (int(inicio), int(fim))).fetchall():
-                        conta[linha["r"]] += int(linha["n"] or 0)
+                        n = int(linha["n"] or 0)
+                        conta[linha["r"]] += n
+                        if linha["r"] == "WIN":
+                            etapa = max(0, min(2, int(linha["e"] or 0)))
+                            conta["WIN_" + str(etapa)] += n
                     p = conexao.execute(sql_pend, (int(inicio), int(fim))).fetchone()
                     conta["pendentes"] += int(p["n"] or 0) if p else 0
                 finally:
@@ -9063,7 +9071,7 @@ def _fonte_resumo(tamanho):
         return ImageFont.load_default()
 
 
-def _desenhar_resumo_hora(texto_hora, win, loss, empate):
+def _desenhar_resumo_hora(texto_hora, win, loss, empate, w0=0, w1=0, w2=0):
     """PNG em memória (BytesIO) ou None se o Pillow não estiver instalado."""
 
     try:
@@ -9073,7 +9081,7 @@ def _desenhar_resumo_hora(texto_hora, win, loss, empate):
         return None
 
     try:
-        L, A = 1000, 640
+        L, A = 1000, 700
         img = Image.new("RGBA", (L, A), (0, 0, 0, 255))
         d = ImageDraw.Draw(img)
 
@@ -9165,7 +9173,12 @@ def _desenhar_resumo_hora(texto_hora, win, loss, empate):
         if empate:
             rodape += f"   ·   Empate: {empate}"
         texto3d(rodape, 505, _fonte_resumo(40), (235, 240, 255), (60, 70, 120), prof=3)
-        texto3d("DEAF WISDOM ACADEMY", 566, _fonte_resumo(34), (70, 175, 255), (10, 60, 150), prof=3)
+
+        # de onde vieram os WIN: direto, Gale 1, Gale 2
+        texto3d(f"Direto: {w0}   ·   Gale 1: {w1}   ·   Gale 2: {w2}", 568,
+                _fonte_resumo(34), (120, 255, 170), (0, 70, 35), prof=3)
+
+        texto3d("DEAF WISDOM ACADEMY", 628, _fonte_resumo(34), (70, 175, 255), (10, 60, 150), prof=3)
 
         img = img.convert("RGB")
         saida = BytesIO()
@@ -9230,11 +9243,13 @@ def enviar_resumo_hora():
 
     legenda = (
         f"📊 <b>RESULTADO {texto_hora}</b>\n"
-        f"✅ WIN <b>{win}</b>  x  <b>{loss}</b> LOSS ❌"
+        f"✅ WIN <b>{win}</b>  x  <b>{loss}</b> LOSS ❌\n"
+        f"🎯 Direto: {conta['WIN_0']} · Gale 1: {conta['WIN_1']} · Gale 2: {conta['WIN_2']}"
         + (f"\n🤝 Empate: {empate}" if empate else "")
     )
 
-    png = _desenhar_resumo_hora(texto_hora, win, loss, empate)
+    png = _desenhar_resumo_hora(texto_hora, win, loss, empate,
+                                conta["WIN_0"], conta["WIN_1"], conta["WIN_2"])
 
     try:
         _executor_telegram.submit(_enviar_resumo_hora_sync, png, legenda)
