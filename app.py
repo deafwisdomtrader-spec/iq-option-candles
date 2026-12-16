@@ -360,7 +360,9 @@ def _enviar_cartao_telegram_sync(caminho_imagem, caption, chat_id=None):
     # CERTO que o texto não chegou. Se a confirmação só atrasou, o
     # texto provavelmente está no grupo, e apagar o ícone deixaria
     # o cartão sem a imagem.
-    if estado_texto == FALHOU and id_sticker:
+    # RECUSADO também: o Telegram rejeitou o texto (ex.: HTML
+    # quebrado), então é certo que ele não está no grupo.
+    if estado_texto in (FALHOU, RECUSADO) and id_sticker:
         _apagar_mensagem_telegram(id_sticker, chat_id=chat_id)
 
 
@@ -396,7 +398,7 @@ def enviar_telegram_foto(caminho_imagem, caption, chat_id=None):
                 _fila_telegram,
                 ") — cartao descartado para nao chegar atrasado.",
             )
-            return
+            return False
         _fila_telegram += 1
 
     def _tarefa():
@@ -407,11 +409,16 @@ def enviar_telegram_foto(caminho_imagem, caption, chat_id=None):
             with _lock_fila_telegram:
                 _fila_telegram -= 1
 
+    # Devolve True se o cartão entrou na fila (False = descartado).
+    # Quem chama pode ignorar; o mt4.py usa para saber se a
+    # entrada foi mesmo ao grupo.
     try:
         _executor_telegram.submit(_tarefa)
+        return True
     except Exception:
         with _lock_fila_telegram:
             _fila_telegram -= 1
+        return False
 
 
 # ============================================================
@@ -561,6 +568,78 @@ def gratis_ao_enviar_sinal(par, analise):
         caption,
         chat_id=TELEGRAM_CHAT_ID_GRATIS,
     )
+
+
+def gratis_copiar_sinal_mt4(par, entrada_em, sinal, caption, imagem):
+    """Sinal do MT4 no grupo grátis, DENTRO das listas de 5.
+
+    Mesma regra do robô: só entra se tem lista aberta agora e ela
+    ainda não encheu. Devolve True se o cartão foi para a fila.
+    """
+
+    if not TELEGRAM_CHAT_ID_GRATIS:
+        return False
+
+    try:
+        gratis_aviso_inicio()
+    except Exception:
+        pass
+
+    janela = _janela_gratis_atual()
+
+    if not janela:
+        return False
+
+    chave_j, inicio_ts, hora = janela
+    chave_s = (str(par), int(entrada_em), str(sinal))
+
+    with _gratis_lock:
+
+        lista = _gratis.setdefault(chave_j, {
+            "inicio": inicio_ts,
+            "hora": hora,
+            "sinais": [],
+            "resultados": {},
+            "resumo": False,
+        })
+
+        if chave_s in lista["sinais"] or len(lista["sinais"]) >= GRATIS_POR_LISTA:
+            return False
+
+        lista["sinais"].append(chave_s)
+        numero = len(lista["sinais"])
+
+    nome = _nome_lista(hora)
+    dia = datetime.fromtimestamp(inicio_ts, tz=FUSO_BR).strftime("%d/%m")
+
+    if numero == 1:
+        enviar_telegram_foto(
+            None,
+            f"📋 <b>LISTA {nome}</b> · {dia}\n"
+            "────────────\n"
+            f"🎁 {GRATIS_POR_LISTA} sinais grátis a partir das {hora:02d}:00\n"
+            "⏱ Martingale até G2 (opcional)\n"
+            "📌 Cada sinal chega com o horário de entrada, e o\n"
+            "resultado sai logo depois.\n\n"
+            "⚠️ <i>Alerta técnico e educacional.</i>",
+            chat_id=TELEGRAM_CHAT_ID_GRATIS,
+        )
+
+    foi = enviar_telegram_foto(
+        imagem,
+        caption + f"\n\n🎁 Lista {nome.lower()} · sinal {numero} de {GRATIS_POR_LISTA}",
+        chat_id=TELEGRAM_CHAT_ID_GRATIS,
+    )
+
+    if not foi:
+        # Não chegou: devolve a vaga para a lista não ficar com buraco.
+        with _gratis_lock:
+            try:
+                lista["sinais"].remove(chave_s)
+            except ValueError:
+                pass
+
+    return bool(foi)
 
 
 def gratis_ao_enviar_resultado(par, entrada_em, sinal, final, etapa, imagem, caption):
@@ -1087,19 +1166,41 @@ def anti_loss_estado():
         agora.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     )
 
+    # Conta o LOSS final do robô E o do MT4 (só o que foi ao grupo do
+    # robô). "fim" = quando a sequência (entrada + G1 + G2) acabou.
+    consulta_com_mt4 = """
+        SELECT entrada_em, entrada_em + ? AS fim FROM historico_sinais
+         WHERE avisado_tg = 1
+           AND resultado_final = 'LOSS'
+           AND entrada_em >= ?
+        UNION ALL
+        SELECT entrada_em, entrada_em + 3 * COALESCE(duracao, 60) AS fim FROM mt4_sinais
+         WHERE avisado = 1
+           AND no_grupo_robo = 1
+           AND resultado_final = 'LOSS'
+           AND entrada_em >= ?
+      ORDER BY fim DESC
+    """
+    consulta_so_robo = """
+        SELECT entrada_em, entrada_em + ? AS fim FROM historico_sinais
+         WHERE avisado_tg = 1
+           AND resultado_final = 'LOSS'
+           AND entrada_em >= ?
+      ORDER BY fim DESC
+    """
+
     try:
         with _db_lock:
             conexao = _conectar_db()
-            linhas = conexao.execute(
-                """
-                SELECT entrada_em FROM historico_sinais
-                 WHERE avisado_tg = 1
-                   AND resultado_final = 'LOSS'
-                   AND entrada_em >= ?
-              ORDER BY entrada_em DESC
-                """,
-                (inicio_dia,),
-            ).fetchall()
+            try:
+                linhas = conexao.execute(
+                    consulta_com_mt4, (3 * TIMEFRAME, inicio_dia, inicio_dia)
+                ).fetchall()
+            except Exception:
+                # Tabela do MT4 faltando: segue só com o robô.
+                linhas = conexao.execute(
+                    consulta_so_robo, (3 * TIMEFRAME, inicio_dia)
+                ).fetchall()
             conexao.close()
     except Exception:
         return livre
@@ -1122,7 +1223,7 @@ def anti_loss_estado():
 
     if minutos > 0:
         # A sequência (entrada + G1 + G2) termina 3 velas depois da entrada.
-        fim = int(linhas[0]["entrada_em"]) + 3 * TIMEFRAME
+        fim = int(linhas[0]["fim"])
         ate = fim + minutos * 60
         if time.time() < ate:
             livre.update(bloqueado=True, motivo="PAUSA3" if grande else "PAUSA", ate=ate)
@@ -1201,9 +1302,15 @@ def _anti_loss_avisar_stop(estado):
         pass
 
 
-def pode_enviar_sinal_agora(par=None, entrada_em=None, sinal=None):
+def pode_enviar_sinal_agora(par=None, entrada_em=None, sinal=None,
+                            duracao_vela=None, origem="robo"):
     """True só se não houver sequência aberta e a espera
     mínima já tiver passado.
+
+    duracao_vela: segundos de cada vela da operação (60 no robô; o
+    MT4 pode mandar M5 = 300). A trava segura entrada + G1 + G2.
+    origem: "robo" ou "mt4". O acompanhante só confere as do robô;
+    as do MT4 são fechadas quando o EA manda o resultado.
     """
 
     global _ultima_entrada_enviada
@@ -1236,8 +1343,9 @@ def pode_enviar_sinal_agora(par=None, entrada_em=None, sinal=None):
             #
             # Agora só solta 90 s depois que a vela do G2 FECHOU.
             entrada_aberta = int(_sequencia_aberta.get("entrada_em") or 0)
+            vela_aberta = int(_sequencia_aberta.get("duracao") or TIMEFRAME)
             if entrada_aberta:
-                livre = agora > entrada_aberta + 3 * TIMEFRAME + SEQUENCIA_FOLGA
+                livre = agora > entrada_aberta + 3 * vela_aberta + SEQUENCIA_FOLGA
             else:
                 livre = idade >= SEQUENCIA_TEMPO_MAXIMO
 
@@ -1281,6 +1389,8 @@ def pode_enviar_sinal_agora(par=None, entrada_em=None, sinal=None):
                 "sinal": str(sinal or "").upper(),
                 "criado_em": agora,
                 "conferidas": 0,
+                "duracao": int(duracao_vela or TIMEFRAME),
+                "origem": str(origem or "robo"),
             }
 
         return True
@@ -2182,6 +2292,30 @@ def iniciar_db():
                 CREATE TABLE IF NOT EXISTS manutencao_feita (
                     chave     TEXT PRIMARY KEY,
                     feita_em  INTEGER
+                )
+            """)
+
+            # ------------------------------------------------------
+            # SINAIS DO MT4 (rota /mt4/sinal, arquivo mt4.py)
+            # ------------------------------------------------------
+            # Separado do historico_sinais de proposito: o MT4 nao
+            # entra no aprendizado nem na conferencia do worker.
+            # Serve para: nao mandar repetido (mesmo depois de um
+            # deploy), so mandar o resultado de entrada que foi ao
+            # grupo, e contar o LOSS do MT4 no anti-loss.
+            conexao.execute("""
+                CREATE TABLE IF NOT EXISTS mt4_sinais (
+                    par             TEXT    NOT NULL,
+                    entrada_em      INTEGER NOT NULL,
+                    indicador       TEXT    NOT NULL,
+                    sinal           TEXT,
+                    duracao         INTEGER,
+                    no_grupo_robo   INTEGER DEFAULT 0,
+                    avisado         INTEGER DEFAULT 0,
+                    resultado_final TEXT,
+                    etapa           INTEGER,
+                    criado_em       INTEGER,
+                    PRIMARY KEY (par, entrada_em, indicador)
                 )
             """)
 
@@ -9203,6 +9337,10 @@ def _acompanhar_sequencia():
     if not aberta or aberta.get("sinal") not in ("CALL", "PUT"):
         return
 
+    # Operação do MT4: quem fecha é o EA, mandando o resultado.
+    if aberta.get("origem", "robo") != "robo":
+        return
+
     par = aberta["par"]
     entrada = int(aberta["entrada_em"])
     sinal = aberta["sinal"]
@@ -10416,6 +10554,18 @@ try:
             nome_bonito=nome_bonito,
             chat_vip=TELEGRAM_CHAT_ID,
             chat_gratis=TELEGRAM_CHAT_ID_GRATIS,
+            # O MT4 segue as MESMAS regras do robô: uma operação por
+            # vez, espera entre sinais, anti-loss e listas do grátis.
+            ajudantes={
+                "pode_enviar": pode_enviar_sinal_agora,
+                "encerrar": encerrar_sequencia,
+                "avisar_pausa": anti_loss_avisar_pausa,
+                "gratis_sinal": gratis_copiar_sinal_mt4,
+                "gratis_resultado": gratis_ao_enviar_resultado,
+                "conectar_db": _conectar_db,
+                "db_lock": _db_lock,
+                "db_pronto": _DB_PRONTO,
+            },
         )
     )
     print("MT4: ligado em /mt4/sinal")
