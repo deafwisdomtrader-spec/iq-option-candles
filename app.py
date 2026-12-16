@@ -1913,6 +1913,11 @@ DIFERENCA_MINIMA_PADRAO = max(1, min(8, int(
     os.getenv("DIFERENCA_MINIMA", "5")
 )))
 
+# Não manda sinal com diferença de 7+ pontos ("MUITO FORTE"): no
+# histórico real esses acertaram menos (44%) que os FORTE (51%).
+# BLOQUEAR_MUITO_FORTE=0 no Render volta como era antes.
+BLOQUEAR_MUITO_FORTE = os.getenv("BLOQUEAR_MUITO_FORTE", "1").strip() != "0"
+
 # ============================================================
 # CONEXÃO PERSISTENTE
 # ============================================================
@@ -4547,6 +4552,25 @@ def analisar_sinal(candles, par=None, tf=None):
         else:
             status = "AGUARDE — ENFRAQUECIDO PELO HISTÓRICO"
             motivo_filtro = "ENFRAQUECIDO_PELO_HISTORICO"
+
+    # --------------------------------------------------------
+    # FILTRO "MUITO FORTE" (diferença de 7+ pontos)
+    # --------------------------------------------------------
+    #
+    # No histórico real (dez/2026) os sinais MUITO_FORTE acertaram
+    # MENOS que os FORTE: 44% (132 sinais) contra 51% (453).
+    # Quando TUDO aponta para o mesmo lado, o preço muitas vezes já
+    # andou demais e volta. Por isso esses sinais não são enviados.
+    # Para voltar como era: BLOQUEAR_MUITO_FORTE=0 no Render.
+    if (
+        BLOQUEAR_MUITO_FORTE
+        and sinal in ("CALL", "PUT")
+        and abs(pontos_call_final - pontos_put_final) >= 7
+    ):
+        sinal = "AGUARDANDO"
+        status = "AGUARDE — PREÇO ESTICADO DEMAIS"
+        motivo_filtro = "BLOQUEADO_MUITO_FORTE"
+        confianca = 0
 
     if sinal in ("CALL", "PUT"):
         motivo_filtro = "APROVADO"
