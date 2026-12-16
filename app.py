@@ -4998,6 +4998,250 @@ def ver_historico():
 
 
 # ============================================================
+# TAXA REAL — QUANTO O ROBÔ ACERTA DE VERDADE, POR PAR
+# ============================================================
+#
+# Página simples para o produtor acompanhar, sem precisar ler
+# JSON. Mostra, por par, nos últimos N dias:
+#
+#   SEM GALE  -> só a vela de entrada (coluna "resultado").
+#                É ESTA que diz se a estratégia ganha dinheiro.
+#                Empate com pagamento de 86%: 53,8%.
+#   COM GALE  -> o que o grupo viu, até o G2 ("resultado_final").
+#                Parece melhor, mas cada LOSS custa quase 8
+#                entradas. Empate: ~90%.
+#
+# Duas tabelas: só o que FOI AO GRUPO, e todos os sinais (inclui
+# os que só apareceram no painel do site).
+#
+# Só lê o banco. Não conecta na corretora, não manda nada.
+#
+# Uso: /taxa-real            -> últimos 7 dias
+#      /taxa-real?dias=30    -> últimos 30 dias (máximo 90)
+#      /taxa-real?json=1     -> os mesmos dados em JSON
+# ============================================================
+
+TAXA_EMPATE_SEM_GALE = 53.8
+TAXA_EMPATE_COM_GALE = 90.0
+TAXA_AMOSTRA_MINIMA = 30
+
+
+def _taxa_por_par(desde, so_grupo):
+    """Linhas por par: total, wins/losses sem gale e com gale."""
+
+    filtro_grupo = "AND avisado_tg = 1" if so_grupo else ""
+
+    with _db_lock:
+        conexao = _conectar_db()
+        linhas = conexao.execute(
+            f"""
+            SELECT par,
+                   SUM(resultado = 'WIN')        AS w1,
+                   SUM(resultado = 'LOSS')       AS l1,
+                   SUM(resultado_final = 'WIN')  AS wf,
+                   SUM(resultado_final = 'LOSS') AS lf
+              FROM historico_sinais
+             WHERE entrada_em >= ?
+               AND resultado IN ('WIN', 'LOSS')
+               {filtro_grupo}
+          GROUP BY par
+            """,
+            (int(desde),),
+        ).fetchall()
+        conexao.close()
+
+    saida = []
+
+    for linha in linhas:
+
+        w1 = int(linha["w1"] or 0)
+        l1 = int(linha["l1"] or 0)
+        wf = int(linha["wf"] or 0)
+        lf = int(linha["lf"] or 0)
+
+        n1 = w1 + l1
+        nf = wf + lf
+
+        saida.append({
+            "par": str(linha["par"]),
+            "nome": nome_bonito(linha["par"]),
+            "operacoes": n1,
+            "win_sem_gale": w1,
+            "loss_sem_gale": l1,
+            "taxa_sem_gale": round(100 * w1 / n1, 1) if n1 else None,
+            "operacoes_com_gale": nf,
+            "win_com_gale": wf,
+            "loss_com_gale": lf,
+            "taxa_com_gale": round(100 * wf / nf, 1) if nf else None,
+        })
+
+    saida.sort(key=lambda item: item["operacoes"], reverse=True)
+
+    # Linha de TOTAL no fim.
+    if saida:
+        w1 = sum(i["win_sem_gale"] for i in saida)
+        l1 = sum(i["loss_sem_gale"] for i in saida)
+        wf = sum(i["win_com_gale"] for i in saida)
+        lf = sum(i["loss_com_gale"] for i in saida)
+        saida.append({
+            "par": "TOTAL",
+            "nome": "TOTAL",
+            "operacoes": w1 + l1,
+            "win_sem_gale": w1,
+            "loss_sem_gale": l1,
+            "taxa_sem_gale": round(100 * w1 / (w1 + l1), 1) if (w1 + l1) else None,
+            "operacoes_com_gale": wf + lf,
+            "win_com_gale": wf,
+            "loss_com_gale": lf,
+            "taxa_com_gale": round(100 * wf / (wf + lf), 1) if (wf + lf) else None,
+        })
+
+    return saida
+
+
+@app.get("/taxa-real")
+def taxa_real():
+
+    import html as _html
+
+    try:
+        dias = int(request.args.get("dias", "7"))
+    except (TypeError, ValueError):
+        dias = 7
+    dias = max(1, min(90, dias))
+
+    desde = int(time.time()) - dias * 86400
+
+    if not _DB_PRONTO:
+        return jsonify({"ok": False, "erro": "Banco de histórico indisponível."}), 200
+
+    try:
+        grupo = _taxa_por_par(desde, so_grupo=True)
+        todos = _taxa_por_par(desde, so_grupo=False)
+    except Exception as erro:
+        return jsonify({"ok": False, "erro": str(erro)[:200]}), 200
+
+    if request.args.get("json") == "1":
+        return jsonify({
+            "ok": True,
+            "dias": dias,
+            "empate_sem_gale": TAXA_EMPATE_SEM_GALE,
+            "empate_com_gale": TAXA_EMPATE_COM_GALE,
+            "amostra_minima": TAXA_AMOSTRA_MINIMA,
+            "grupo": grupo,
+            "todos": todos,
+            "aviso": "Frequência do passado. Não é garantia de resultado futuro.",
+        })
+
+    def _celula_taxa(taxa, empate, n):
+        if taxa is None:
+            return "<td class='num'>--</td>"
+        if n < TAXA_AMOSTRA_MINIMA:
+            classe = "pouco"
+        elif taxa >= empate:
+            classe = "bom"
+        else:
+            classe = "ruim"
+        return f"<td class='num {classe}'>{taxa:.1f}%</td>"
+
+    def _tabela(titulo, explica, linhas):
+        partes = [f"<h2>{_html.escape(titulo)}</h2>",
+                  f"<p class='explica'>{_html.escape(explica)}</p>"]
+        if not linhas:
+            partes.append("<p class='vazio'>Nenhuma operação com resultado neste período.</p>")
+            return "".join(partes)
+        partes.append(
+            "<table><thead><tr>"
+            "<th>Par</th><th class='num'>Ops</th>"
+            "<th class='num'>Sem gale</th><th class='num'>W / L</th>"
+            "<th class='num'>Com gale</th><th class='num'>W / L</th>"
+            "</tr></thead><tbody>"
+        )
+        for item in linhas:
+            total = item["par"] == "TOTAL"
+            partes.append("<tr class='total'>" if total else "<tr>")
+            nome = item["nome"]
+            if not total and nome != item["par"]:
+                nome = nome + " <span class='tec'>" + _html.escape(item["par"]) + "</span>"
+            else:
+                nome = _html.escape(nome)
+            partes.append(f"<td>{nome}</td>")
+            partes.append(f"<td class='num'>{item['operacoes']}</td>")
+            partes.append(_celula_taxa(item["taxa_sem_gale"], TAXA_EMPATE_SEM_GALE, item["operacoes"]))
+            partes.append(f"<td class='num wl'>{item['win_sem_gale']} / {item['loss_sem_gale']}</td>")
+            partes.append(_celula_taxa(item["taxa_com_gale"], TAXA_EMPATE_COM_GALE, item["operacoes_com_gale"]))
+            partes.append(f"<td class='num wl'>{item['win_com_gale']} / {item['loss_com_gale']}</td>")
+            partes.append("</tr>")
+        partes.append("</tbody></table>")
+        return "".join(partes)
+
+    botoes = "".join(
+        f"<a class='botao{' ativo' if d == dias else ''}' href='/taxa-real?dias={d}'>{d} dias</a>"
+        for d in (1, 7, 30, 90)
+    )
+
+    css = """
+body{margin:0;padding:24px 16px 64px;background:#fbfbfa;color:#15202b;
+  font:16px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:760px;margin:0 auto}
+h1{font-size:26px;margin:0 0 4px;font-weight:650}
+h2{font-size:19px;margin:32px 0 2px;font-weight:620}
+.quando,.explica{color:#6b7883;margin:0 0 12px;font-size:15px}
+.botoes{margin:16px 0 8px}
+a.botao{display:inline-block;margin:0 8px 8px 0;padding:8px 14px;border-radius:6px;
+  border:1px solid #c8d0d6;color:#15202b;text-decoration:none;font-size:15px;background:#fff}
+a.botao.ativo{background:#15202b;color:#fff;border-color:#15202b}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th{text-align:left;font-size:13px;color:#6b7883;font-weight:600;padding:6px 8px;
+  border-bottom:1px solid #c8d0d6}
+td{padding:7px 8px;border-top:1px solid #ebe9e5}
+.num{text-align:right}
+.wl{color:#6b7883;font-size:14px}
+.tec{color:#6b7883;font-size:12px;margin-left:4px}
+.bom{color:#0f7b3f;font-weight:640}
+.ruim{color:#b3261e;font-weight:640}
+.pouco{color:#a8740a}
+tr.total td{border-top:2px solid #15202b;font-weight:650}
+.legenda{margin:24px 0 0;padding:12px 14px;background:#f1f0ec;border-radius:6px;font-size:14px}
+.vazio{color:#6b7883}
+"""
+
+    partes = [
+        "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>",
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>",
+        "<title>Taxa real do robô</title><style>", css, "</style></head>",
+        "<body><div class='wrap'>",
+        "<h1>Taxa real do robô</h1>",
+        "<p class='quando'>Últimos ", str(dias), " dia(s) · gerado em ",
+        datetime.now(tz=FUSO_BR).strftime("%d/%m %H:%M"), "</p>",
+        "<p class='botoes'>", botoes, "</p>",
+        _tabela(
+            "O que foi ao grupo",
+            "Só os sinais que saíram no Telegram. É o resultado que o aluno viveu.",
+            grupo,
+        ),
+        _tabela(
+            "Todos os sinais",
+            "Inclui os que só apareceram no painel do site. Amostra maior, mede a estratégia.",
+            todos,
+        ),
+        "<p class='legenda'>",
+        f"<b>Sem gale</b>: só a vela de entrada. Empate com pagamento de 86% = "
+        f"<b>{TAXA_EMPATE_SEM_GALE:.1f}%</b>. É esta que diz se a estratégia ganha dinheiro.<br>",
+        f"<b>Com gale</b>: até o G2, o que o grupo viu. Cada LOSS custa quase 8 entradas, "
+        f"por isso o empate sobe para <b>~{TAXA_EMPATE_COM_GALE:.0f}%</b>.<br>",
+        "<span class='bom'>Verde</span>: acima do empate. ",
+        "<span class='ruim'>Vermelho</span>: abaixo. ",
+        f"<span class='pouco'>Amarelo</span>: menos de {TAXA_AMOSTRA_MINIMA} operações, "
+        "ainda não dá para confiar.<br><br>",
+        "Frequência do passado. Não é garantia de resultado futuro.",
+        "</p></div></body></html>",
+    ]
+
+    return "".join(partes)
+
+
+# ============================================================
 # VELAS ANTIGAS (só leitura, para TESTAR estratégias)
 # ============================================================
 #
@@ -8848,11 +9092,22 @@ def _loop_worker(geracao=0):
             os.getenv("INTERVALO_WORKER", "180")
         )
 
+        # ACORDA SÓ QUANDO A VELA ESTÁ COMPLETA
+        #
+        # Antes acordava 2 s depois da virada. Só que a vela que
+        # acabou de fechar pode vir da corretora com o fechamento
+        # ainda incompleto nos primeiros segundos (é o motivo do
+        # FOLGA_FECHAMENTO = 3 no resultado). O sinal nascia dessa
+        # vela pela metade.
+        #
+        # Agora espera a mesma folga do resultado, mais 2 s de
+        # margem (padrão 5 s). A entrada continua com ~55 s de
+        # aviso no grupo.
         agora = time.time()
         proxima = (
             (int(agora // INTERVALO_WORKER) + 1)
             * INTERVALO_WORKER
-        ) + 2
+        ) + FOLGA_FECHAMENTO + 2
         espera = proxima - agora
         time.sleep(espera if espera > 0 else INTERVALO_WORKER)
 
