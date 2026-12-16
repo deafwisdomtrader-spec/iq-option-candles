@@ -8535,7 +8535,10 @@ def _processar_sinais_worker():
 #
 # Para desligar: RELATORIO_SESSAO=0 no Render.
 
-RELATORIO_SESSAO = os.getenv("RELATORIO_SESSAO", "1") != "0"
+# DESLIGADO por padrão (dez/2026): o grupo agora recebe só as imagens
+# de resultado (cada hora das 9h às 21h + total do dia às 21h).
+# Para voltar o relatório em texto: RELATORIO_SESSAO=1 no Render.
+RELATORIO_SESSAO = os.getenv("RELATORIO_SESSAO", "0") == "1"
 
 # Telegram corta mensagem em 4096 caracteres. Com sessão cheia a
 # lista estoura, então mostramos as últimas e avisamos quantas
@@ -9010,6 +9013,12 @@ RESULTADO_POR_HORA = os.getenv("RESULTADO_POR_HORA", "1") != "0"
 RESUMO_HORA_ESPERA_SEG = 300
 RESUMO_HORA_ESPERA_MAX_SEG = 1500
 
+# Horário das imagens (hora do Brasil): só as horas de 9h às 21h.
+# A primeira imagem é a de 09:00 até 10:00; a última, 20:00 até 21:00.
+# Às 21h sai também a imagem com o TOTAL de 09:00 até 21:00.
+RESUMO_HORA_INICIO = int(os.getenv("RESUMO_HORA_INICIO", "9"))
+RESUMO_HORA_FIM = int(os.getenv("RESUMO_HORA_FIM", "21"))
+
 
 def _hora_recem_fechada(agora=None):
     """(inicio, fim, chave) da última hora cheia que já fechou."""
@@ -9099,7 +9108,8 @@ def _fonte_resumo(tamanho):
         return ImageFont.load_default()
 
 
-def _desenhar_resumo_hora(texto_hora, win, loss, empate, w0=0, w1=0, w2=0):
+def _desenhar_resumo_hora(texto_hora, win, loss, empate, w0=0, w1=0, w2=0,
+                          titulo="RESULTADO DA HORA"):
     """PNG em memória (BytesIO) ou None se o Pillow não estiver instalado."""
 
     try:
@@ -9176,7 +9186,7 @@ def _desenhar_resumo_hora(texto_hora, win, loss, empate, w0=0, w1=0, w2=0):
         except Exception as erro:
             print("RESUMO HORA: logo não carregou —", str(erro)[:80])
 
-        texto3d("RESULTADO DA HORA", 44, _fonte_resumo(46), (255, 210, 70), (150, 95, 0), prof=4)
+        texto3d(titulo, 44, _fonte_resumo(46), (255, 210, 70), (150, 95, 0), prof=4)
         texto3d(texto_hora, 150, _fonte_resumo(58), (255, 255, 255), (80, 95, 150), prof=5)
 
         # caixas WIN e LOSS em 3D
@@ -9256,6 +9266,11 @@ def enviar_resumo_hora():
     except Exception:
         return
 
+    # Só as horas de 9h às 21h (fora disso o grupo não recebe imagem).
+    hora_ini = datetime.fromtimestamp(inicio, tz=FUSO_BR).hour
+    if not (RESUMO_HORA_INICIO <= hora_ini < RESUMO_HORA_FIM):
+        return
+
     passou = time.time() - fim
     if passou < RESUMO_HORA_ESPERA_SEG:
         return
@@ -9292,6 +9307,55 @@ def enviar_resumo_hora():
         _executor_telegram.submit(_enviar_resumo_hora_sync, png, legenda)
         print("RESUMO HORA:", texto_hora, "WIN", win, "x", loss, "LOSS",
               "(imagem)" if png is not None else "(texto)")
+    except Exception:
+        pass
+
+
+def enviar_resumo_dia():
+    """Às 21h: UMA imagem com o TOTAL de 09:00 até 21:00 (chave no banco).
+    Sai depois da imagem da última hora (20:00 até 21:00)."""
+
+    if not RESULTADO_POR_HORA:
+        return
+
+    agora = datetime.now(tz=FUSO_BR)
+    fim_dt = agora.replace(hour=RESUMO_HORA_FIM % 24, minute=0, second=0, microsecond=0)
+    if agora < fim_dt:
+        return                      # ainda não deu 21h hoje
+    ini_dt = fim_dt.replace(hour=RESUMO_HORA_INICIO)
+    inicio, fim = int(ini_dt.timestamp()), int(fim_dt.timestamp())
+    chave = "total|" + ini_dt.strftime("%Y-%m-%d")
+
+    passou = time.time() - fim
+    if passou < RESUMO_HORA_ESPERA_SEG + 60:    # um pouco depois da imagem da hora
+        return
+    if passou > 6 * 3600:                       # passou muito (servidor ficou fora): não manda velho
+        return
+
+    conta = _contar_resultados_hora(inicio, fim)
+    if passou < RESUMO_HORA_ESPERA_MAX_SEG + 60 and conta["pendentes"] > 0:
+        return
+
+    win, loss, empate = conta["WIN"], conta["LOSS"], conta["EMPATE"]
+    if win + loss + empate == 0:
+        return
+
+    if not _marcar_relatorio_enviado(chave):
+        return
+
+    texto_hora = f"{ini_dt.strftime('%H:%M')} até {fim_dt.strftime('%H:%M')}"
+    legenda = (
+        f"🏆 <b>RESULTADO DO DIA {texto_hora}</b>\n"
+        f"✅ WIN <b>{win}</b>  x  <b>{loss}</b> LOSS ❌\n"
+        f"🟢 Direto {conta['WIN_0']}  🟡 G1 {conta['WIN_1']}  🟠 G2 {conta['WIN_2']}"
+        + (f"\n🤝 Empate: {empate}" if empate else "")
+    )
+    png = _desenhar_resumo_hora(texto_hora, win, loss, empate,
+                                conta["WIN_0"], conta["WIN_1"], conta["WIN_2"],
+                                titulo="RESULTADO DO DIA")
+    try:
+        _executor_telegram.submit(_enviar_resumo_hora_sync, png, legenda)
+        print("RESUMO DIA:", texto_hora, "WIN", win, "x", loss, "LOSS")
     except Exception:
         pass
 
@@ -9522,6 +9586,12 @@ def _loop_worker(geracao=0):
             enviar_resumo_hora()
         except Exception as erro:
             print("RESUMO HORA: erro —", str(erro)[:120])
+
+        # Imagem com o TOTAL do dia (09:00 até 21:00), 1 vez às 21h.
+        try:
+            enviar_resumo_dia()
+        except Exception as erro:
+            print("RESUMO DIA: erro —", str(erro)[:120])
 
         # Aviso animado na hora de cada lista do grupo grátis.
         try:
