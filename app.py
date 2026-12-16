@@ -14,10 +14,49 @@ import requests
 # (evita depender de tzdata instalado no servidor do Render).
 FUSO_BR = timezone(timedelta(hours=-3))
 
-from flask import Flask, jsonify, request
+import hmac
+
+from flask import Flask, jsonify, request, Response
 from iqoptionapi.stable_api import IQ_Option
 
 app = Flask(__name__)
+
+
+# ------------------------------------------------------------
+# SENHA DAS ROTAS DE ADMINISTRAÇÃO
+# ------------------------------------------------------------
+# As rotas que forçam login na corretora (/teste-cru e
+# /diagnostico?testar=1) ou testam nomes de ativos (/testar-ativos)
+# só abrem com senha. Antes qualquer pessoa com o endereço podia
+# forçar logins seguidos e fazer a IQ Option bloquear a conta.
+#
+# O navegador pede usuário e senha numa janelinha: o usuário pode
+# ser qualquer coisa, a senha é a do ADMIN_SENHA.
+#
+# Sem ADMIN_SENHA no Render, essas rotas ficam FECHADAS para todo
+# mundo (é o jeito seguro de falhar).
+ADMIN_SENHA = (os.getenv("ADMIN_SENHA") or "").strip()
+
+
+def _exigir_admin():
+    """None se a senha confere. Senão, a resposta de bloqueio."""
+
+    if not ADMIN_SENHA:
+        return Response(
+            "Rota fechada: configure ADMIN_SENHA no Render.", 403
+        )
+
+    auth = request.authorization
+    senha = (auth.password if auth else "") or ""
+
+    if not hmac.compare_digest(senha.encode(), ADMIN_SENHA.encode()):
+        return Response(
+            "Senha necessária.",
+            401,
+            {"WWW-Authenticate": 'Basic realm="admin"'},
+        )
+
+    return None
 
 
 @app.after_request
@@ -1681,6 +1720,19 @@ PARES_ACOES = [
     # 3 minutos, então cada moeda volta à tela a cada ~5 minutos.
 ]
 
+
+
+def _par_conhecido(par):
+    """Só aceita nomes que já estão nas listas acima.
+
+    Um nome errado não dá erro: ele TRAVA a biblioteca da corretora
+    e derruba o painel inteiro. As rotas públicas (/candles,
+    /candles/<par>, /resultado/<par>, /velas-antigas/<par>) recusam
+    qualquer nome que não esteja aqui. Para testar um nome novo,
+    use /testar-ativos (com senha).
+    """
+    par = str(par or "").strip().upper()
+    return par in PARES or par in PARES_FOREX or par in PARES_ACOES
 
 
 ESTRATEGIA = (
@@ -4577,115 +4629,6 @@ def analisar_sinal(candles, par=None, tf=None):
 
 
 # ============================================================
-# ABRIR POSIÇÃO (CALL / PUT)
-# ============================================================
-
-def abrir_posicao(iq, par, direcao, valor, duracao=1):
-    """
-    Abre uma posição de CALL ou PUT.
-
-    Tenta primeiro a opção binária/turbo clássica (iq.buy).
-    Muitos pares -OTC não aceitam mais binária, então cai
-    automaticamente para a opção digital (iq.buy_digital_spot),
-    que é o que a maioria dos pares OTC usa hoje em dia.
-    """
-
-    direcao = direcao.strip().lower()
-
-    if direcao not in ("call", "put"):
-        raise ValueError(
-            "Direção inválida. Use 'call' ou 'put'."
-        )
-
-    # ---- Tentativa 1: binária / turbo ----
-    try:
-
-        status, order_id = iq.buy(
-            valor,
-            par,
-            direcao,
-            duracao,
-        )
-
-        if status:
-
-            return {
-                "tipo": "binary",
-                "id": order_id,
-            }
-
-    except Exception:
-
-        pass
-
-    # ---- Tentativa 2: opção digital ----
-    status, order_id = iq.buy_digital_spot(
-        par,
-        valor,
-        direcao,
-        duracao,
-    )
-
-    if not status:
-
-        raise RuntimeError(
-            "A corretora recusou a ordem "
-            f"(binária e digital falharam) para {par}. "
-            f"Retorno: {order_id}"
-        )
-
-    return {
-        "tipo": "digital",
-        "id": order_id,
-    }
-
-
-def verificar_resultado(iq, tipo, order_id, timeout=180):
-    """
-    Fica escutando o resultado da ordem até ela fechar
-    ou até estourar o timeout (em segundos).
-    """
-
-    inicio = time.time()
-
-    while time.time() - inicio < timeout:
-
-        try:
-
-            if tipo == "digital":
-
-                finalizada, lucro = iq.check_win_digital_v2(
-                    order_id
-                )
-
-            else:
-
-                lucro = iq.check_win_v4(order_id)
-
-                finalizada = lucro is not None
-
-            if finalizada:
-
-                return {
-                    "finalizado": True,
-                    "lucro": lucro,
-                }
-
-        except Exception:
-
-            pass
-
-        time.sleep(1)
-
-    return {
-        "finalizado": False,
-        "lucro": None,
-        "aviso": "Tempo de espera esgotado, "
-        "consulte o resultado depois pelo painel da IQ Option.",
-    }
-
-
-# ============================================================
 # HOME
 # ============================================================
 
@@ -5169,6 +5112,9 @@ def velas_antigas(par):
 
     par = par.strip().upper()
 
+    if not _par_conhecido(par):
+        return jsonify({"ok": False, "par": par, "erro": "par desconhecido"}), 400
+
     try:
         quantas = max(100, min(20000, int(request.args.get("n", "2000"))))
     except Exception:
@@ -5552,6 +5498,13 @@ def teste_forex():
 def resultado_sinal(par):
 
     par = par.strip().upper()
+
+    if not _par_conhecido(par):
+        return jsonify({
+            "par": par,
+            "status": "PAR_DESCONHECIDO",
+            "mensagem": "par fora das listas do robo",
+        }), 400
 
     try:
         inicio_candle = int(
@@ -6158,6 +6111,13 @@ def candles_par(par):
 
     par = par.strip().upper()
 
+    if not _par_conhecido(par):
+        return jsonify({
+            "ok": False,
+            "par": par,
+            "erro": "par desconhecido",
+        }), 400
+
     try:
 
         iq = conectar_com_timeout()
@@ -6362,121 +6322,6 @@ def candles_par(par):
 
             "etapa":
                 "conexão/candles/análise",
-
-        }), 503
-
-
-# ============================================================
-# OPERAR (CALL / PUT) — EXECUÇÃO REAL DE ORDEM
-# ============================================================
-
-@app.get("/operar/<par>")
-def operar(par):
-
-    par = par.strip().upper()
-
-    direcao = request.args.get(
-        "direcao",
-        ""
-    ).strip().lower()
-
-    if direcao not in ("call", "put"):
-
-        return jsonify({
-
-            "ok": False,
-
-            "erro":
-                "Parâmetro 'direcao' obrigatório: "
-                "use ?direcao=call ou ?direcao=put",
-
-        }), 400
-
-    try:
-
-        valor = float(
-            request.args.get("valor", "1")
-        )
-
-    except ValueError:
-
-        valor = 1.0
-
-    try:
-
-        duracao = int(
-            request.args.get("duracao", "1")
-        )
-
-    except ValueError:
-
-        duracao = 1
-
-    try:
-
-        iq = conectar_com_timeout()
-
-        posicao = abrir_posicao(
-            iq,
-            par,
-            direcao,
-            valor,
-            duracao,
-        )
-
-        resultado = verificar_resultado(
-            iq,
-            posicao["tipo"],
-            posicao["id"],
-        )
-
-        return jsonify({
-
-            "ok": True,
-
-            "fonte": "IQ Option",
-
-            "operacao": True,
-
-            "par": par,
-
-            "direcao": direcao,
-
-            "valor": valor,
-
-            "duracao_min": duracao,
-
-            "tipo_operacao": posicao["tipo"],
-
-            "id_ordem": posicao["id"],
-
-            "timestamp": int(time.time()),
-
-            **resultado,
-
-        })
-
-    except Exception as erro:
-
-        global _iq
-
-        _iq = None
-
-        return jsonify({
-
-            "ok": False,
-
-            "fonte": "IQ Option",
-
-            "operacao": True,
-
-            "par": par,
-
-            "erro": str(erro),
-
-            "tipo_erro": type(erro).__name__,
-
-            "etapa": "abrindo ordem",
 
         }), 503
 
@@ -6719,7 +6564,8 @@ def candles():
                 p.strip().upper()
                 for p in
                 pares_param.split(",")
-                if p.strip()
+                # Nome fora das listas trava a biblioteca: ignora.
+                if p.strip() and _par_conhecido(p)
             ]
 
         else:
@@ -7871,6 +7717,10 @@ a.botao.claro { background:#fff; color:#15202b; border:1px solid #c8d0d6; }
 @app.get("/teste-cru")
 def teste_cru():
 
+    bloqueio = _exigir_admin()
+    if bloqueio:
+        return bloqueio
+
     import html as _html
 
     testar_lib = request.args.get("lib") == "1"
@@ -8283,6 +8133,25 @@ RELATORIO_SESSAO = os.getenv("RELATORIO_SESSAO", "1") != "0"
 # ficaram de fora.
 RELATORIO_MAX_LINHAS = 40
 
+# ESPERA DEPOIS QUE A SESSÃO FECHA
+#
+# Antes o relatório saía às 12:00:02, logo na virada. Só que um
+# sinal com entrada às 11:58 ainda estava no G1 ou no G2 — sem
+# resultado no banco. Ele ficava FORA do relatório e, como a chave
+# já tinha sido marcada, nunca mais aparecia.
+#
+# Agora o relatório espera:
+#   - pelo menos RELATORIO_ESPERA_SEG depois do fim da sessão
+#     (padrão 600 = 10 min: entrada + G1 + G2 + folga);
+#   - e, se ainda houver sinal DO GRUPO sem resultado, espera mais,
+#     até RELATORIO_ESPERA_MAX_SEG (padrão 1800 = 30 min). Passou
+#     disso, manda com o que tem, para o relatório não sumir.
+RELATORIO_ESPERA_SEG = max(0, int(os.getenv("RELATORIO_ESPERA_SEG", "600")))
+RELATORIO_ESPERA_MAX_SEG = max(
+    RELATORIO_ESPERA_SEG,
+    int(os.getenv("RELATORIO_ESPERA_MAX_SEG", "1800")),
+)
+
 NOMES_SESSAO = ["MADRUGADA", "MANHÃ", "TARDE", "NOITE"]
 
 
@@ -8392,6 +8261,32 @@ def _buscar_operacoes_da_sessao(inicio, fim):
     except Exception:
 
         return []
+
+
+def _pendentes_do_grupo_na_sessao(inicio, fim):
+    """Quantos sinais que FORAM AO GRUPO nesta sessão ainda estão
+    sem resultado (a sequência de gale ainda não fechou)."""
+
+    if not _DB_PRONTO:
+        return 0
+
+    try:
+        with _db_lock:
+            conexao = _conectar_db()
+            linha = conexao.execute(
+                """
+                SELECT COUNT(*) AS n FROM historico_sinais
+                 WHERE entrada_em >= ?
+                   AND entrada_em <  ?
+                   AND avisado_tg = 1
+                   AND resultado IS NULL
+                """,
+                (int(inicio), int(fim)),
+            ).fetchone()
+            conexao.close()
+        return int(linha["n"] or 0) if linha else 0
+    except Exception:
+        return 0
 
 
 def montar_relatorio_sessao(operacoes, nome, inicio, fim):
@@ -8635,6 +8530,18 @@ def enviar_relatorio_sessao():
     try:
         inicio, fim, nome, chave = _sessao_recem_fechada()
     except Exception:
+        return
+
+    # Dá tempo para os últimos sinais da sessão fecharem o gale.
+    passou = time.time() - fim
+
+    if passou < RELATORIO_ESPERA_SEG:
+        return
+
+    if (
+        passou < RELATORIO_ESPERA_MAX_SEG
+        and _pendentes_do_grupo_na_sessao(inicio, fim) > 0
+    ):
         return
 
     operacoes = _buscar_operacoes_da_sessao(inicio, fim)
@@ -9837,6 +9744,12 @@ def diagnostico():
 
     testar = request.args.get("testar") == "1"
 
+    # Olhar continua aberto. Só o TESTE (que força login) pede senha.
+    if testar:
+        bloqueio = _exigir_admin()
+        if bloqueio:
+            return bloqueio
+
     blocos = []
 
     if testar:
@@ -10084,6 +9997,10 @@ def _testar_um_ativo(iq, nome, segundos=8):
 
 @app.get("/testar-ativos")
 def testar_ativos():
+
+    bloqueio = _exigir_admin()
+    if bloqueio:
+        return bloqueio
 
     import html as _html
 
