@@ -6183,7 +6183,7 @@ def resultado_sinal(par):
                 gravado_sc = False
             if gravado_sc:
                 print("RESULTADO:", par, inicio_candle, "sem vela do gale — fechado sem confirmação")
-                if not RESULTADO_POR_HORA and foi_avisado_telegram(par, inicio_candle, sinal):
+                if foi_avisado_telegram(par, inicio_candle, sinal):
                     try:
                         hora_sc =datetime.fromtimestamp(int(inicio_candle), tz=FUSO_BR).strftime("%H:%M")
                         enviar_telegram_foto(
@@ -6250,16 +6250,9 @@ def resultado_sinal(par):
                             resultado_final,
                             etapa_final,
                         )
-                        # Com RESULTADO_POR_HORA ligado, o VIP não recebe
-                        # o resultado de cada sinal: recebe a imagem da
-                        # hora (enviar_resumo_hora). A imagem/caption
-                        # continuam montadas porque o grátis usa.
-                        if not RESULTADO_POR_HORA:
-                            enviar_telegram_foto(imagem, caption)
-                        else:
-                            # So o sticker (WIN / LOSS / G1 / G2 / EMPATE),
-                            # sem o texto. O placar vem na imagem da hora.
-                            enviar_telegram_foto(imagem, None)
+                        # Cartao completo (sticker + texto) em cada sinal,
+                        # como sempre foi. A imagem da hora vem A MAIS.
+                        enviar_telegram_foto(imagem, caption)
 
                         # 3º LOSS do dia (6º, 9º...): aviso da pausa de 15 min.
                         if resultado_final == "LOSS":
@@ -8981,7 +8974,9 @@ def enviar_relatorio_sessao():
 #
 # Hora sem nenhum resultado não manda nada.
 #
-# Para voltar ao resultado de cada sinal: RESULTADO_POR_HORA=0 no Render.
+# O resultado de cada sinal (sticker + texto) CONTINUA saindo normal;
+# a imagem da hora vem a mais.
+# Para desligar a imagem da hora: RESULTADO_POR_HORA=0 no Render.
 
 RESULTADO_POR_HORA = os.getenv("RESULTADO_POR_HORA", "1") != "0"
 
