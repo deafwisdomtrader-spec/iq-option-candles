@@ -9179,8 +9179,17 @@ def _desenhar_resumo_hora(texto_hora, win, loss, empate, w0=0, w1=0, w2=0):
         texto3d(rodape, 505, _fonte_resumo(40), (235, 240, 255), (60, 70, 120), prof=3)
 
         # de onde vieram os WIN: direto, Gale 1, Gale 2
-        texto3d(f"Direto: {w0}   ·   Gale 1: {w1}   ·   Gale 2: {w2}", 568,
-                _fonte_resumo(34), (120, 255, 170), (0, 70, 35), prof=3)
+        # cada um na sua cor: Direto verde, G1 amarelo, G2 laranja
+        f_gale = _fonte_resumo(40)
+        partes = (
+            (f"Direto: {w0}", (120, 255, 170), (0, 70, 35),   90, 390),
+            (f"G1: {w1}",     (255, 225, 60),  (120, 90, 0),  390, 640),
+            (f"G2: {w2}",     (255, 150, 40),  (130, 55, 0),  640, 910),
+        )
+        for txt, cor, lado, gx0, gx1 in partes:
+            texto3d(txt, 562, f_gale, cor, lado, prof=3, x0=gx0, x1=gx1)
+        for sx in (390, 640):
+            texto3d("·", 562, f_gale, (150, 160, 200), (40, 45, 80), prof=2, x0=sx - 20, x1=sx + 20)
 
         texto3d("DEAF WISDOM ACADEMY", 628, _fonte_resumo(34), (70, 175, 255), (10, 60, 150), prof=3)
 
@@ -9248,7 +9257,7 @@ def enviar_resumo_hora():
     legenda = (
         f"📊 <b>RESULTADO {texto_hora}</b>\n"
         f"✅ WIN <b>{win}</b>  x  <b>{loss}</b> LOSS ❌\n"
-        f"🎯 Direto: {conta['WIN_0']} · Gale 1: {conta['WIN_1']} · Gale 2: {conta['WIN_2']}"
+        f"🟢 Direto {conta['WIN_0']}  🟡 G1 {conta['WIN_1']}  🟠 G2 {conta['WIN_2']}"
         + (f"\n🤝 Empate: {empate}" if empate else "")
     )
 
