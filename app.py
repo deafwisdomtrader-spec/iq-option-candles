@@ -8292,7 +8292,7 @@ FOREX_DESCANSO = 1800
 #
 # Se a corretora responder MERCADO FECHADO no meio da semana,
 # o robô vai sozinho para o OTC por 30 min (FOREX_DESCANSO).
-# E se o Forex ficar 12 min sem sinal, o OTC entra de reserva
+# E se o Forex ficar 6 min sem sinal, o OTC entra de reserva
 # (OTC_RESERVA_MIN).
 #
 # As três horas ficam em variáveis de ambiente para você poder
@@ -8374,13 +8374,14 @@ _turno_cripto = False
 # dá sinal: o grupo chegava a ficar 30 a 45 min sem nada.
 #
 # Agora: com o Forex aberto, o robô procura no Forex. Se passar
-# OTC_RESERVA_MIN minutos (padrão 12) sem nenhum sinal no grupo,
+# OTC_RESERVA_MIN minutos (padrão 6, contados do último sinal
+# enviado; a operação em andamento não conta) sem nenhum sinal no grupo,
 # ele passa a alternar: uma volta Forex, uma volta OTC, até sair
 # um sinal. Saiu o sinal, volta a ser só Forex.
 #
 # Pausa do anti-loss continua valendo (nada sai durante a pausa).
 # Para desligar: OTC_RESERVA_MIN=0 no Render.
-OTC_RESERVA_MIN = max(0, int(os.getenv("OTC_RESERVA_MIN", "12")))
+OTC_RESERVA_MIN = max(0, int(os.getenv("OTC_RESERVA_MIN", "6")))
 
 _turno_reserva = False
 
@@ -8500,26 +8501,102 @@ def _ler_json_resposta(resposta):
         return None
 
 
+# ------------------------------------------------------------
+# MAIS PARES POR VOLTA (dez/2026)
+# ------------------------------------------------------------
+# Antes o worker olhava só 5 pares por minuto (o grupo da rotação
+# de 3 min). Com 15 pares no Forex, muita entrada boa passava sem
+# ninguém ver, e o grupo recebia uns 5 sinais por hora.
+#
+# Agora olha WORKER_PARES_POR_VOLTA pares por minuto (padrão 10),
+# em lotes de 5 (o limite seguro de cada busca), girando pela
+# lista inteira: no Forex cada par é olhado a cada 1,5 min.
+# O site continua com a rotação dele, não muda nada lá.
+#
+# Para voltar como era: WORKER_PARES_POR_VOLTA=5 no Render.
+WORKER_PARES_POR_VOLTA = max(5, min(15, int(
+    os.getenv("WORKER_PARES_POR_VOLTA", "10")
+)))
+
+_worker_indice_pares = {}
+
+
+def _pares_da_volta(mercado):
+    """Próximos pares do mercado para o worker olhar nesta volta."""
+
+    if mercado == "forex":
+        lista = PARES_FOREX
+    elif mercado == "acoes":
+        lista = PARES_ACOES
+    else:
+        lista = PARES
+
+    lista = list(lista or [])
+    if not lista:
+        return []
+
+    total = len(lista)
+    quantos = min(WORKER_PARES_POR_VOLTA, total)
+    inicio = _worker_indice_pares.get(mercado, 0) % total
+    _worker_indice_pares[mercado] = (inicio + quantos) % total
+
+    return [lista[(inicio + k) % total] for k in range(quantos)]
+
+
 def _processar_sinais_worker():
     """Executa a mesma análise de pares usada pelo painel.
 
     Alterna entre OTC e mercado aberto, para o Telegram deixar
-    de ser só OTC.
+    de ser só OTC. Olha WORKER_PARES_POR_VOLTA pares por volta,
+    em lotes de 5.
     """
 
     mercado = _mercado_da_vez()
+    pares_volta = _pares_da_volta(mercado)
 
-    # Marca: esta chamada é do worker, pode mandar para o grupo.
-    _contexto_tg.worker = True
-    try:
-        with app.test_request_context(
-            "/candles?mercado=" + mercado
+    if pares_volta:
+        lotes = [pares_volta[i:i + 5] for i in range(0, len(pares_volta), 5)]
+    else:
+        lotes = [[]]                # sem lista: deixa a rota decidir
+
+    resultados = []
+
+    for numero, lote in enumerate(lotes):
+
+        # A entrada precisa de tempo de aviso. Se o primeiro lote
+        # demorou e o minuto já vai longe, o resto fica para a
+        # próxima volta (o sinal nasceria em cima da hora).
+        if numero > 0 and time.time() % 60 > 40:
+            break
+
+        url = "/candles?mercado=" + mercado
+        if lote:
+            url += "&pares=" + ",".join(lote)
+
+        # Marca: esta chamada é do worker, pode mandar para o grupo.
+        _contexto_tg.worker = True
+        try:
+            with app.test_request_context(url):
+                resposta = candles()
+        except Exception:
+            continue
+        finally:
+            _contexto_tg.worker = False
+
+        dados_lote = _ler_json_resposta(resposta) or {}
+        resultados_lote = dados_lote.get("resultados") or []
+        resultados.extend(resultados_lote)
+
+        # Forex: se o primeiro lote veio TODO fechado, nem busca o resto.
+        if (
+            mercado == "forex"
+            and resultados_lote
+            and all(
+                str(item.get("status") or "").startswith("MERCADO FECHADO")
+                for item in resultados_lote
+            )
         ):
-            resposta = candles()
-    except Exception:
-        return
-    finally:
-        _contexto_tg.worker = False
+            break
 
     if mercado != "forex":
         return
@@ -8534,13 +8611,6 @@ def _processar_sinais_worker():
     # Nesse caso o Forex descansa 30 minutos e o worker fica
     # só no OTC — sem gastar conexão à toa.
     global _forex_fechado_ate
-
-    dados = _ler_json_resposta(resposta)
-
-    if not dados:
-        return
-
-    resultados = dados.get("resultados") or []
 
     if not resultados:
         return
