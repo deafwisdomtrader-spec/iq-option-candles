@@ -1730,7 +1730,9 @@ PARES = [
     "GBPUSD-OTC",
     "EURJPY-OTC",
     "NZDUSD-OTC",
-    "USDCHF-OTC",
+    # USDCHF-OTC SAIU em 17/12/2026: não aparece para o aluno na
+    # IQ Option (o produtor conferiu), então o aluno não conseguia
+    # entrar no sinal.
     "GBPJPY-OTC",   # em nova medição desde 26/09
     "EURGBP-OTC",   # em nova medição desde 26/09
     "USDJPY-OTC",   # em nova medição desde 26/09
@@ -8282,7 +8284,7 @@ FOREX_DESCANSO = 1800
 # Regra em horário de Brasília:
 #
 #   (pedido do produtor, dez/2026)
-#   domingo          -> OTC, e Forex a partir das 23h
+#   domingo          -> OTC, e Forex a partir das 22h
 #   segunda a quinta -> Forex até 15h, OTC das 15h às 22h,
 #                       Forex de novo a partir das 22h
 #   sexta            -> Forex até as 15h, depois OTC
@@ -8292,14 +8294,15 @@ FOREX_DESCANSO = 1800
 #
 # Se a corretora responder MERCADO FECHADO no meio da semana,
 # o robô vai sozinho para o OTC por 30 min (FOREX_DESCANSO).
-# E se o Forex ficar 6 min sem sinal, o OTC entra de reserva
+# OTC reserva (OTC entrar quando o Forex fica sem sinal) está
+# DESLIGADO: madrugada é só Forex. Para ligar, ver
 # (OTC_RESERVA_MIN).
 #
 # As três horas ficam em variáveis de ambiente para você poder
 # ajustar no Render sem mexer em código:
 #   FOREX_FECHA_HORA   = hora que o Forex sai (seg a sex, padrão 15)
 #   FOREX_ABRE_HORA    = hora que o Forex volta (seg a qui, padrão 22)
-#   FOREX_DOMINGO_HORA = hora que o Forex volta no DOMINGO (padrão 23)
+#   FOREX_DOMINGO_HORA = hora que o Forex volta no DOMINGO (padrão 22)
 FOREX_FECHA_HORA = max(0, min(23, int(
     os.getenv("FOREX_FECHA_HORA", "15")
 )))
@@ -8309,7 +8312,7 @@ FOREX_ABRE_HORA = max(0, min(23, int(
 )))
 
 FOREX_DOMINGO_HORA = max(0, min(23, int(
-    os.getenv("FOREX_DOMINGO_HORA", "23")
+    os.getenv("FOREX_DOMINGO_HORA", "22")
 )))
 
 
@@ -8341,7 +8344,7 @@ def _forex_no_horario():
     if dia == 5:                        # sábado: fechado
         return False
 
-    if dia == 6:                        # domingo: Forex a partir das 23h
+    if dia == 6:                        # domingo: Forex a partir das 22h
         return hora >= FOREX_DOMINGO_HORA
 
     if dia == 4:                        # sexta: Forex até as 15h
@@ -8373,7 +8376,8 @@ _turno_cripto = False
 # De madrugada o Forex fica parado (sessão da Ásia) e quase não
 # dá sinal: o grupo chegava a ficar 30 a 45 min sem nada.
 #
-# Agora: com o Forex aberto, o robô procura no Forex. Se passar
+# Agora: com o Forex aberto, o robô procura no Forex. SÓ DE
+# MADRUGADA (0h às 6h, OTC_RESERVA_DE / OTC_RESERVA_ATE), se passar
 # OTC_RESERVA_MIN minutos (padrão 6, contados do último sinal
 # enviado; a operação em andamento não conta) sem nenhum sinal no grupo,
 # ele passa a alternar: uma volta Forex, uma volta OTC, até sair
@@ -8381,15 +8385,32 @@ _turno_cripto = False
 #
 # Pausa do anti-loss continua valendo (nada sai durante a pausa).
 # Para desligar: OTC_RESERVA_MIN=0 no Render.
-OTC_RESERVA_MIN = max(0, int(os.getenv("OTC_RESERVA_MIN", "6")))
+# DESLIGADO por padrão (17/12/2026): o produtor quer madrugada SÓ
+# Forex. Para ligar de novo: OTC_RESERVA_MIN=6 no Render.
+OTC_RESERVA_MIN = max(0, int(os.getenv("OTC_RESERVA_MIN", "0")))
+
+# SÓ DE MADRUGADA (pedido do produtor, 17/12/2026): no horário do
+# Forex de dia o grupo recebe SÓ Forex. A reserva vale das
+# OTC_RESERVA_DE até as OTC_RESERVA_ATE horas (padrão 0h às 6h).
+OTC_RESERVA_DE = max(0, min(23, int(os.getenv("OTC_RESERVA_DE", "0"))))
+OTC_RESERVA_ATE = max(0, min(24, int(os.getenv("OTC_RESERVA_ATE", "6"))))
 
 _turno_reserva = False
 
 
 def _otc_reserva_ligada():
-    """Faz OTC_RESERVA_MIN minutos ou mais que não sai sinal no grupo?"""
+    """Faz OTC_RESERVA_MIN minutos ou mais que não sai sinal no grupo?
+    (só de madrugada)"""
 
     if OTC_RESERVA_MIN <= 0:
+        return False
+
+    hora = datetime.now(tz=FUSO_BR).hour
+    if OTC_RESERVA_DE <= OTC_RESERVA_ATE:
+        na_faixa = OTC_RESERVA_DE <= hora < OTC_RESERVA_ATE
+    else:                           # ex.: 22h até 6h (passa da meia-noite)
+        na_faixa = hora >= OTC_RESERVA_DE or hora < OTC_RESERVA_ATE
+    if not na_faixa:
         return False
 
     aberta = _sequencia_aberta
