@@ -9015,8 +9015,10 @@ RESUMO_HORA_ESPERA_MAX_SEG = 1500
 
 # Imagem da hora: sai TODA hora (hora do Brasil), 5 min depois da
 # hora fechar, sempre que a hora teve resultado.
-# Às 21h sai também a imagem com o TOTAL de 09:00 até 21:00
-# (RESUMO_HORA_INICIO e RESUMO_HORA_FIM valem só para o TOTAL).
+# E 2 TOTAIS por dia, 12h cada:
+#   21:06 -> TOTAL de 09:00 até 21:00 (RESULTADO DO DIA)
+#   09:06 -> TOTAL de 21:00 até 09:00 (RESULTADO DA NOITE)
+# (RESUMO_HORA_INICIO e RESUMO_HORA_FIM valem só para os TOTAIS).
 RESUMO_HORA_INICIO = int(os.getenv("RESUMO_HORA_INICIO", "9"))
 RESUMO_HORA_FIM = int(os.getenv("RESUMO_HORA_FIM", "21"))
 
@@ -9312,19 +9314,33 @@ def enviar_resumo_hora():
 
 
 def enviar_resumo_dia():
-    """Às 21h: UMA imagem com o TOTAL de 09:00 até 21:00 (chave no banco).
-    Sai depois da imagem da última hora (20:00 até 21:00)."""
+    """Dois TOTAIS por dia, 12h cada (chave no banco, sai 1 vez só):
+      - DIA:   09:00 até 21:00, sai às 21:06
+      - NOITE: 21:00 até 09:00 (do dia seguinte), sai às 09:06
+    Cada um sai depois da imagem da última hora dele."""
+
+    _enviar_total_periodo(RESUMO_HORA_INICIO, RESUMO_HORA_FIM,
+                          "total", "RESULTADO DO DIA")
+    _enviar_total_periodo(RESUMO_HORA_FIM, RESUMO_HORA_INICIO,
+                          "noite", "RESULTADO DA NOITE")
+
+
+def _enviar_total_periodo(hora_ini, hora_fim, prefixo, titulo):
+    """TOTAL de hora_ini até hora_fim (hora do Brasil).
+    Se hora_fim for menor que hora_ini, o período passa da meia-noite
+    (ex.: 21h até 9h)."""
 
     if not RESULTADO_POR_HORA:
         return
 
     agora = datetime.now(tz=FUSO_BR)
-    fim_dt = agora.replace(hour=RESUMO_HORA_FIM % 24, minute=0, second=0, microsecond=0)
+    fim_dt = agora.replace(hour=hora_fim % 24, minute=0, second=0, microsecond=0)
     if agora < fim_dt:
-        return                      # ainda não deu 21h hoje
-    ini_dt = fim_dt.replace(hour=RESUMO_HORA_INICIO)
+        return                      # ainda não deu a hora do fim hoje
+    horas = (hora_fim - hora_ini) % 24 or 24
+    ini_dt = fim_dt - timedelta(hours=horas)
     inicio, fim = int(ini_dt.timestamp()), int(fim_dt.timestamp())
-    chave = "total|" + ini_dt.strftime("%Y-%m-%d")
+    chave = prefixo + "|" + ini_dt.strftime("%Y-%m-%d")
 
     passou = time.time() - fim
     if passou < RESUMO_HORA_ESPERA_SEG + 60:    # um pouco depois da imagem da hora
@@ -9345,17 +9361,18 @@ def enviar_resumo_dia():
 
     texto_hora = f"{ini_dt.strftime('%H:%M')} até {fim_dt.strftime('%H:%M')}"
     legenda = (
-        f"🏆 <b>RESULTADO DO DIA {texto_hora}</b>\n"
+        f"{'🌙' if prefixo == 'noite' else '🏆'} <b>{titulo} {texto_hora}</b>\n"
         f"✅ WIN <b>{win}</b>  x  <b>{loss}</b> LOSS ❌\n"
         f"🟢 Direto {conta['WIN_0']}  🟡 G1 {conta['WIN_1']}  🟠 G2 {conta['WIN_2']}"
         + (f"\n🤝 Empate: {empate}" if empate else "")
     )
     png = _desenhar_resumo_hora(texto_hora, win, loss, empate,
                                 conta["WIN_0"], conta["WIN_1"], conta["WIN_2"],
-                                titulo="RESULTADO DO DIA")
+                                titulo=titulo)
     try:
         _executor_telegram.submit(_enviar_resumo_hora_sync, png, legenda)
-        print("RESUMO DIA:", texto_hora, "WIN", win, "x", loss, "LOSS")
+        print("RESUMO " + ("NOITE" if prefixo == "noite" else "DIA") + ":",
+              texto_hora, "WIN", win, "x", loss, "LOSS")
     except Exception:
         pass
 
@@ -9587,7 +9604,8 @@ def _loop_worker(geracao=0):
         except Exception as erro:
             print("RESUMO HORA: erro —", str(erro)[:120])
 
-        # Imagem com o TOTAL do dia (09:00 até 21:00), 1 vez às 21h.
+        # Imagens com o TOTAL: dia 09:00–21:00 (sai 21:06) e
+        # noite 21:00–09:00 (sai 09:06).
         try:
             enviar_resumo_dia()
         except Exception as erro:
