@@ -8281,25 +8281,35 @@ FOREX_DESCANSO = 1800
 # ------------------------------------------------------------
 # Regra em horário de Brasília:
 #
-#   segunda a quinta -> aberto até as 16h,
-#                       fecha, e volta às 22h
-#   sexta            -> aberto até as 16h e não volta
-#   sábado           -> fechado o dia todo
-#   domingo          -> volta a partir das 22h
+#   (pedido do produtor, dez/2026)
+#   domingo          -> OTC, e Forex a partir das 23h
+#   segunda a quinta -> Forex até 15h, OTC das 15h às 22h,
+#                       Forex de novo a partir das 22h
+#   sexta            -> Forex até as 15h, depois OTC
+#   sábado           -> OTC o dia todo
 #
-# Quando o Forex está fechado, o robô fica só no OTC — que
-# roda 24 horas. Ou seja, o OTC cobre automaticamente o fim de
-# semana e a faixa das 16h às 22h nos dias úteis.
+# Fora do Forex o robô fica no OTC, que roda 24 horas.
 #
-# As duas horas ficam em variáveis de ambiente para você poder
-# ajustar no Render sem mexer em código, caso a corretora mude
-# o horário dela.
+# Se a corretora responder MERCADO FECHADO no meio da semana,
+# o robô vai sozinho para o OTC por 30 min (FOREX_DESCANSO).
+# E se o Forex ficar 12 min sem sinal, o OTC entra de reserva
+# (OTC_RESERVA_MIN).
+#
+# As três horas ficam em variáveis de ambiente para você poder
+# ajustar no Render sem mexer em código:
+#   FOREX_FECHA_HORA   = hora que o Forex sai (seg a sex, padrão 15)
+#   FOREX_ABRE_HORA    = hora que o Forex volta (seg a qui, padrão 22)
+#   FOREX_DOMINGO_HORA = hora que o Forex volta no DOMINGO (padrão 23)
 FOREX_FECHA_HORA = max(0, min(23, int(
-    os.getenv("FOREX_FECHA_HORA", "16")
+    os.getenv("FOREX_FECHA_HORA", "15")
 )))
 
 FOREX_ABRE_HORA = max(0, min(23, int(
     os.getenv("FOREX_ABRE_HORA", "22")
+)))
+
+FOREX_DOMINGO_HORA = max(0, min(23, int(
+    os.getenv("FOREX_DOMINGO_HORA", "23")
 )))
 
 
@@ -8331,14 +8341,14 @@ def _forex_no_horario():
     if dia == 5:                        # sábado: fechado
         return False
 
-    if dia == 6:                        # domingo: volta à noite
-        return hora >= FOREX_ABRE_HORA
+    if dia == 6:                        # domingo: Forex a partir das 23h
+        return hora >= FOREX_DOMINGO_HORA
 
-    if dia == 4:                        # sexta: fecha e não volta
+    if dia == 4:                        # sexta: Forex até as 15h
         return hora < FOREX_FECHA_HORA
 
-    # Segunda a quinta: aberto de madrugada até o fechamento,
-    # e de novo a partir da reabertura à noite.
+    # Segunda a quinta: Forex até 15h, OTC das 15h às 22h,
+    # Forex de novo a partir das 22h.
     return hora < FOREX_FECHA_HORA or hora >= FOREX_ABRE_HORA
 
 
@@ -8357,6 +8367,46 @@ CRIPTO_NO_TELEGRAM = os.getenv("CRIPTO_NO_TELEGRAM", "0") == "1"
 
 _turno_cripto = False
 
+# ------------------------------------------------------------
+# OTC RESERVA (dez/2026)
+# ------------------------------------------------------------
+# De madrugada o Forex fica parado (sessão da Ásia) e quase não
+# dá sinal: o grupo chegava a ficar 30 a 45 min sem nada.
+#
+# Agora: com o Forex aberto, o robô procura no Forex. Se passar
+# OTC_RESERVA_MIN minutos (padrão 12) sem nenhum sinal no grupo,
+# ele passa a alternar: uma volta Forex, uma volta OTC, até sair
+# um sinal. Saiu o sinal, volta a ser só Forex.
+#
+# Pausa do anti-loss continua valendo (nada sai durante a pausa).
+# Para desligar: OTC_RESERVA_MIN=0 no Render.
+OTC_RESERVA_MIN = max(0, int(os.getenv("OTC_RESERVA_MIN", "12")))
+
+_turno_reserva = False
+
+
+def _otc_reserva_ligada():
+    """Faz OTC_RESERVA_MIN minutos ou mais que não sai sinal no grupo?"""
+
+    if OTC_RESERVA_MIN <= 0:
+        return False
+
+    aberta = _sequencia_aberta
+    if aberta:
+        # Tem operação rolando (entrada + G1 + G2): não é "sem sinal".
+        # Trava velha, que já passou do G2, não conta.
+        try:
+            fim = (int(aberta.get("entrada_em") or 0)
+                   + 3 * int(aberta.get("duracao") or TIMEFRAME)
+                   + SEQUENCIA_FOLGA)
+        except Exception:
+            fim = 0
+        if time.time() < fim:
+            return False
+
+    ultima = _ultima_entrada_enviada or 0
+    return time.time() - ultima >= OTC_RESERVA_MIN * 60
+
 
 def _mercado_da_vez():
     """Decide qual mercado o worker analisa nesta volta.
@@ -8370,7 +8420,7 @@ def _mercado_da_vez():
            Forex fechado ->  OTC
 
        Isso vem do pedido do produtor: o OTC cobre o fim de
-       semana e a faixa das 16h às 22h, e some do grupo quando o
+       semana e a faixa das 15h às 22h, e some do grupo quando o
        mercado real está funcionando.
 
     2) Cripto alterna com o mercado principal:
@@ -8401,7 +8451,7 @@ def _mercado_da_vez():
     não se perde entrada.
     """
 
-    global _worker_proximo_mercado, _turno_cripto
+    global _worker_proximo_mercado, _turno_cripto, _turno_reserva
 
     # Regra 1: qual é o mercado principal agora?
     if not _forex_no_horario():
@@ -8410,7 +8460,13 @@ def _mercado_da_vez():
         # A tabela diz aberto, mas a corretora respondeu MERCADO
         # FECHADO na última tentativa. Ela manda mais que a tabela.
         principal = "otc"
+    elif _otc_reserva_ligada():
+        # OTC RESERVA: Forex parado há muito tempo sem sinal.
+        # Alterna uma volta Forex, uma volta OTC.
+        _turno_reserva = not _turno_reserva
+        principal = "otc" if _turno_reserva else "forex"
     else:
+        _turno_reserva = False
         principal = "forex"
 
     # Regra 2: alterna com a cripto.
