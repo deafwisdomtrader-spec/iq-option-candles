@@ -9013,9 +9013,10 @@ RESULTADO_POR_HORA = os.getenv("RESULTADO_POR_HORA", "1") != "0"
 RESUMO_HORA_ESPERA_SEG = 300
 RESUMO_HORA_ESPERA_MAX_SEG = 1500
 
-# Horário das imagens (hora do Brasil): só as horas de 9h às 21h.
-# A primeira imagem é a de 09:00 até 10:00; a última, 20:00 até 21:00.
-# Às 21h sai também a imagem com o TOTAL de 09:00 até 21:00.
+# Imagem da hora: sai TODA hora (hora do Brasil), 5 min depois da
+# hora fechar, sempre que a hora teve resultado.
+# Às 21h sai também a imagem com o TOTAL de 09:00 até 21:00
+# (RESUMO_HORA_INICIO e RESUMO_HORA_FIM valem só para o TOTAL).
 RESUMO_HORA_INICIO = int(os.getenv("RESUMO_HORA_INICIO", "9"))
 RESUMO_HORA_FIM = int(os.getenv("RESUMO_HORA_FIM", "21"))
 
@@ -9266,10 +9267,9 @@ def enviar_resumo_hora():
     except Exception:
         return
 
-    # Só as horas de 9h às 21h (fora disso o grupo não recebe imagem).
-    hora_ini = datetime.fromtimestamp(inicio, tz=FUSO_BR).hour
-    if not (RESUMO_HORA_INICIO <= hora_ini < RESUMO_HORA_FIM):
-        return
+    # Imagem da hora: TODAS as horas do dia (22h, 23h, 0h... também).
+    # Hora sem nenhum resultado não manda nada (ver abaixo).
+    # O TOTAL do dia continua de 09:00 até 21:00 (sai 21:06).
 
     passou = time.time() - fim
     if passou < RESUMO_HORA_ESPERA_SEG:
