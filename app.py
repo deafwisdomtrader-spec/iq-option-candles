@@ -4564,10 +4564,18 @@ def analisar_sinal(candles, par=None, tf=None):
     # Quando TUDO aponta para o mesmo lado, o preço muitas vezes já
     # andou demais e volta. Por isso esses sinais não são enviados.
     # Para voltar como era: BLOQUEAR_MUITO_FORTE=0 no Render.
+    #
+    # CONTA SÓ OS PONTOS DOS INDICADORES (17/12/2026)
+    # Antes contava os pontos JÁ com o bônus do histórico. Um par
+    # com histórico BOM ganhava +2: 6x0 virava 8x0 e era bloqueado
+    # como "esticado". Com histórico RUIM já era bloqueado também.
+    # Resultado: quando os pares do Forex juntaram amostra, quase
+    # nenhum sinal passava e o grupo ficou parado das 22h às 23h46.
+    # O bônus do histórico não estica preço nenhum: fica de fora.
     if (
         BLOQUEAR_MUITO_FORTE
         and sinal in ("CALL", "PUT")
-        and abs(pontos_call_final - pontos_put_final) >= 7
+        and abs(pontos_call - pontos_put) >= 7
     ):
         sinal = "AGUARDANDO"
         status = "AGUARDE — PREÇO ESTICADO DEMAIS"
