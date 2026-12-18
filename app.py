@@ -1260,10 +1260,12 @@ def anti_loss_avisar_pausa():
 
     hora = datetime.fromtimestamp(estado["ate"], tz=FUSO_BR).strftime("%H:%M")
 
+    # 18/12/2026: sem o número de LOSS no aviso (pedido do dono:
+    # "cliente vai reclamar"). Só a pausa e a hora da volta.
     texto = (
-        f"🛑 <b>{estado.get('loss_hoje')} LOSS HOJE</b>\n"
+        f"⏸ <b>PAUSA DE {ANTI_LOSS_PAUSA_GRANDE_MIN} MINUTOS</b>\n"
         "────────────\n"
-        f"⏸ Pausa de {ANTI_LOSS_PAUSA_GRANDE_MIN} minutos para proteger a banca.\n"
+        "Pausa para proteger a banca.\n"
         f"⏰ Os sinais voltam às {hora}.\n"
         "Respire e volte com a cabeça fria. 💙"
     )
@@ -1289,11 +1291,11 @@ def _anti_loss_avisar_stop(estado):
 
     _anti_loss_avisado_dia = hoje
 
+    # 18/12/2026: sem o número de LOSS (mesmo motivo do aviso da pausa).
     texto = (
-        "🛑 <b>STOP DO DIA</b>\n"
+        "✅ <b>SINAIS DE HOJE ENCERRADOS</b>\n"
         "────────────\n"
-        f"❌ {estado.get('loss_hoje')} LOSS hoje.\n"
-        "Proteção da banca: sem mais sinais até amanhã.\n"
+        "Proteção da banca: voltamos à meia-noite (00:00).\n"
         "Descanse e volte com a cabeça fria. 💙"
     )
 
