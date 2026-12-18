@@ -139,10 +139,77 @@ FALHOU = "falhou"        # certeza de que não chegou
 RECUSADO = "recusado"    # o Telegram recusou o conteúdo (400)
 
 
-def _post_telegram(metodo, tentativas=3, **kwargs):
-    """Faz o pedido ao Telegram. Devolve (estado, json_ou_None)."""
+# 18/12/2026: o PUT das 10:07 (USDCAD) chegou sem o cartão de texto,
+# e o log não mostrou nada. Qualquer queda de conexão caía no
+# "except Exception" calado e virava TALVEZ, sem tentar de novo.
+# Agora:
+#   - NÃO CONECTOU (DNS, recusou, TLS falhou): é certo que o pedido não
+#     saiu, então tenta de novo, como no ConnectTimeout;
+#   - CAIU NO MEIO: pode ter chegado. O cartão de texto tenta de novo
+#     (repetir_se_caiu=True: cartão repetido é melhor que seta sozinha);
+#     sticker e foto não repetem, para a imagem não sair duplicada;
+#   - todo erro de conexão agora aparece no log (sem o token).
+
+def _erro_telegram_curto(erro):
+    """Erro em uma linha, SEM o token do bot (a URL do erro traz o token)."""
+
+    texto = type(erro).__name__ + ": " + str(erro)
+
+    if TELEGRAM_BOT_TOKEN:
+        texto = texto.replace(TELEGRAM_BOT_TOKEN, "***")
+
+    return texto[:160]
+
+
+def _conexao_nem_abriu(erro):
+    """True quando é CERTO que o pedido não saiu daqui."""
+
+    try:
+        from urllib3.exceptions import (
+            ConnectTimeoutError,
+            MaxRetryError,
+            NewConnectionError,
+            SSLError as Urllib3SSLError,
+        )
+
+        causa = erro.args[0] if erro.args else None
+
+        if isinstance(causa, MaxRetryError):
+            causa = causa.reason
+
+        if isinstance(causa, (NewConnectionError, ConnectTimeoutError, Urllib3SSLError)):
+            return True
+    except Exception:
+        pass
+
+    if isinstance(erro, requests.exceptions.SSLError):
+        return True
+
+    texto = repr(erro)
+
+    return any(
+        pedaco in texto
+        for pedaco in (
+            "Failed to establish a new connection",
+            "NameResolutionError",
+            "name resolution",
+            "getaddrinfo failed",
+        )
+    )
+
+
+def _post_telegram(metodo, tentativas=3, repetir_se_caiu=False, **kwargs):
+    """Faz o pedido ao Telegram. Devolve (estado, json_ou_None).
+
+    repetir_se_caiu: se a conexão cair no meio, tenta de novo em vez
+    de devolver TALVEZ na hora. Só para o texto do cartão.
+    """
 
     url = "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/" + metodo
+
+    # Alguma tentativa pode ter chegado ao Telegram? Se sim, o fim
+    # é TALVEZ, nunca FALHOU (FALHOU apaga o sticker do cartão).
+    pode_ter_chegado = False
 
     for numero in range(max(1, tentativas)):
 
@@ -180,7 +247,8 @@ def _post_telegram(metodo, tentativas=3, **kwargs):
                 return FALHOU, None
 
         except requests.exceptions.ConnectTimeout:
-            pass  # nem conectou: com certeza não chegou
+            # nem conectou: com certeza não chegou
+            print("TELEGRAM:", metodo, "não conectou (tempo) — tentativa", numero + 1)
 
         except requests.exceptions.ReadTimeout:
             # Enviou, mas a resposta não veio. Pode ter chegado.
@@ -188,21 +256,37 @@ def _post_telegram(metodo, tentativas=3, **kwargs):
             print("TELEGRAM:", metodo, "sem confirmação — não vou repetir.")
             return TALVEZ, None
 
-        except Exception:
-            # Conexão caiu no meio: também pode ter chegado.
+        except requests.exceptions.ConnectionError as erro:
+            if _conexao_nem_abriu(erro):
+                # Não conectou: com certeza não chegou. Tenta de novo.
+                print("TELEGRAM:", metodo, "não conectou — tentativa", numero + 1,
+                      "—", _erro_telegram_curto(erro))
+            else:
+                # Caiu no meio: pode ter chegado.
+                pode_ter_chegado = True
+                print("TELEGRAM:", metodo, "conexão caiu — tentativa", numero + 1,
+                      "—", _erro_telegram_curto(erro))
+                if not repetir_se_caiu:
+                    return TALVEZ, None
+
+        except Exception as erro:
+            # Erro que não é de conexão: também pode ter chegado.
+            print("TELEGRAM:", metodo, "erro —", _erro_telegram_curto(erro))
             return TALVEZ, None
 
         if numero < tentativas - 1:
             time.sleep(espera)
 
-    return FALHOU, None
+    return (TALVEZ if pode_ter_chegado else FALHOU), None
 
 
-def _enviar_telegram_texto_sync(mensagem, tentativas=3, chat_id=None):
+def _enviar_telegram_texto_sync(mensagem, tentativas=3, chat_id=None,
+                                repetir_se_caiu=False):
     """Manda o cartão de texto. Devolve ENVIADO, TALVEZ ou FALHOU.
 
     chat_id: grupo de destino. Sem ele, vai para o grupo principal
     (TELEGRAM_CHAT_ID). O grupo grátis passa o dele.
+    repetir_se_caiu: ver _post_telegram (só o texto do cartão usa).
     """
 
     chat = chat_id or TELEGRAM_CHAT_ID
@@ -213,6 +297,7 @@ def _enviar_telegram_texto_sync(mensagem, tentativas=3, chat_id=None):
     estado, _ = _post_telegram(
         "sendMessage",
         tentativas=tentativas,
+        repetir_se_caiu=repetir_se_caiu,
         json={
             "chat_id": chat,
             "text": mensagem,
@@ -359,7 +444,11 @@ def _enviar_cartao_telegram_sync(caminho_imagem, caption, chat_id=None):
     if caption is None:
         return
 
-    estado_texto = _enviar_telegram_texto_sync(caption, chat_id=chat_id)
+    # repetir_se_caiu: seta sem cartão não serve para o aluno; um
+    # cartão repetido (raro) é o mal menor.
+    estado_texto = _enviar_telegram_texto_sync(
+        caption, chat_id=chat_id, repetir_se_caiu=True
+    )
 
     # ÍCONE SEM CARTÃO NÃO SERVE PARA NADA — mas só apaga quando é
     # CERTO que o texto não chegou. Se a confirmação só atrasou, o
