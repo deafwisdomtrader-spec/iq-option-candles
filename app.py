@@ -1046,9 +1046,135 @@ def _mercado_do_par(par):
     return "FOREX"
 
 
+# ------------------------------------------------------------
+# LEITURA DO GRÁFICO NO CARTÃO (CT / CS / RV)
+# ------------------------------------------------------------
+# 18/12/2026, pedido do dono: uma linha no cartão do sinal dizendo
+# como o gráfico está. Mesmas regras do teste\regimes.py e do bloco
+# "LEITURA DO GRÁFICO" do painel do site:
+#   RV reversão     preço a 2,5 ATR da EMA21, ou RSI >= 78 / <= 22
+#   CS consolidação eficiência(20) < 0.25 e faixa de 20 velas <= 6 ATR
+#   CT continuação  eficiência >= 0.35, EMA21 x EMA50 e EMA21 inclinada
+#   senão           sem padrão claro
+# SÓ INFORMAÇÃO: no teste de 5 dias (93 mil minutos), usar isto como
+# filtro não aumentou o acerto. Não muda o sinal, só o texto.
+# Para tirar a linha: LEITURA_GRAFICO_CARTAO=0 no Render.
+
+LEITURA_GRAFICO_CARTAO = os.getenv("LEITURA_GRAFICO_CARTAO", "1").strip() != "0"
+
+
+def _rg_ema_serie(valores, n):
+    k = 2 / (n + 1)
+    e = valores[0]
+    serie = [e]
+    for v in valores[1:]:
+        e = v * k + e * (1 - k)
+        serie.append(e)
+    return serie
+
+
+def _rg_atr(velas, n=14):
+    soma = 0.0
+    for i in range(len(velas) - n, len(velas)):
+        v, ant = velas[i], velas[i - 1]
+        soma += max(v["high"] - v["low"],
+                    abs(v["high"] - ant["close"]),
+                    abs(v["low"] - ant["close"]))
+    return soma / n
+
+
+def _rg_rsi(fech, n=14):
+    ganhos = perdas = 0.0
+    for i in range(len(fech) - n, len(fech)):
+        d = fech[i] - fech[i - 1]
+        if d > 0:
+            ganhos += d
+        else:
+            perdas -= d
+    if perdas == 0:
+        return 100.0
+    return 100 - 100 / (1 + ganhos / perdas)
+
+
+def _rg_eficiencia(fech, n=20):
+    caminho = sum(abs(fech[i] - fech[i - 1]) for i in range(len(fech) - n, len(fech)))
+    if caminho == 0:
+        return 0.0
+    return abs(fech[-1] - fech[-1 - n]) / caminho
+
+
+def detectar_regime_grafico(velas):
+    """velas: só velas FECHADAS (a última é a mais nova).
+
+    Devolve {"regime": CONTINUACAO/CONSOLIDADO/REVERSAO/NEUTRO, ...}.
+    """
+
+    if len(velas) < 55:
+        return {"regime": "NEUTRO"}
+
+    fech = [float(v["close"]) for v in velas]
+    atr = _rg_atr(velas)
+
+    if atr <= 0:
+        return {"regime": "NEUTRO"}
+
+    e21s = _rg_ema_serie(fech, 21)
+    e21 = e21s[-1]
+    e50 = _rg_ema_serie(fech, 50)[-1]
+    inclinacao = (e21s[-1] - e21s[-6]) / atr
+    er = _rg_eficiencia(fech, 20)
+    rsi = _rg_rsi(fech)
+    janela = velas[-20:]
+    topo = max(v["high"] for v in janela)
+    fundo = min(v["low"] for v in janela)
+    faixa = topo - fundo
+    dist = (fech[-1] - e21) / atr
+
+    if abs(dist) >= 2.5 or rsi >= 78 or rsi <= 22:
+        lado = "ALTA" if (dist > 0 or rsi >= 78) else "BAIXA"
+        return {"regime": "REVERSAO", "lado": lado}
+
+    if er < 0.25 and faixa <= 6.0 * atr:
+        pos = (fech[-1] - fundo) / faixa if faixa > 0 else 0.5
+        lugar = "TOPO" if pos >= 0.85 else ("FUNDO" if pos <= 0.15 else "MEIO")
+        return {"regime": "CONSOLIDADO", "lugar": lugar}
+
+    if er >= 0.35 and e21 > e50 and inclinacao > 0.2:
+        return {"regime": "CONTINUACAO", "lado": "ALTA"}
+
+    if er >= 0.35 and e21 < e50 and inclinacao < -0.2:
+        return {"regime": "CONTINUACAO", "lado": "BAIXA"}
+
+    return {"regime": "NEUTRO"}
+
+
+def texto_leitura_grafico(velas):
+    """Linha curta para o cartão. Em qualquer erro devolve None
+    (o cartão sai sem a linha, nunca deixa de sair)."""
+
+    try:
+        r = detectar_regime_grafico(velas)
+    except Exception:
+        return None
+
+    regime = r.get("regime")
+
+    if regime == "CONTINUACAO":
+        return "CT · continuação de " + ("alta" if r.get("lado") == "ALTA" else "baixa")
+
+    if regime == "CONSOLIDADO":
+        lugar = {"TOPO": "no topo", "FUNDO": "no fundo"}.get(r.get("lugar"), "no meio")
+        return "CS · consolidação, " + lugar + " da faixa"
+
+    if regime == "REVERSAO":
+        return "RV · reversão, esticado para " + ("cima" if r.get("lado") == "ALTA" else "baixo")
+
+    return "— sem padrão claro"
+
+
 def montar_caption_sinal(par, analise):
     """Cartão de sinal: mercado, entrada, duração, tendência,
-    força (em bolinhas) e RSI — igual ao formato original.
+    força (em bolinhas), RSI e leitura do gráfico (CT/CS/RV).
     """
 
     sinal = analise.get("sinal")
@@ -1066,6 +1192,9 @@ def montar_caption_sinal(par, analise):
     rsi = analise.get("rsi")
     rsi_texto = str(rsi) if rsi is not None else "--"
 
+    leitura = analise.get("leitura_grafico") if LEITURA_GRAFICO_CARTAO else None
+    linha_leitura = f"📊 Gráfico  {leitura}\n" if leitura else ""
+
     return (
         f"{emoji_titulo} <b>{titulo}</b> · {nome_bonito(par)}\n"
         "────────────\n"
@@ -1074,7 +1203,8 @@ def montar_caption_sinal(par, analise):
         f"⏱ Duração  M1\n\n"
         f"📈 Tendência  {analise.get('tendencia')}\n"
         f"⭐ Força  {forca_bolinhas} {confianca}\n"
-        f"🩸 RSI  {rsi_texto}\n\n"
+        f"🩸 RSI  {rsi_texto}\n"
+        f"{linha_leitura}\n"
         "🔁 Martingale: até G2 (opcional)\n"
         "⚠️ <i>Alerta técnico e educacional.</i>"
     )
@@ -7353,6 +7483,15 @@ def candles():
                             analise_tg.get("sinal"),
                         )
                     ):
+                        # Linha CT/CS/RV do cartão (só informação).
+                        # Vale também para a cópia do grupo grátis.
+                        try:
+                            analise_tg["leitura_grafico"] = texto_leitura_grafico(
+                                descartar_vela_aberta(dados, TIMEFRAME)
+                            )
+                        except Exception:
+                            pass
+
                         enviar_telegram_foto(
                             escolher_imagem_sinal(analise_tg.get("sinal")),
                             montar_caption_sinal(par, analise_tg),
