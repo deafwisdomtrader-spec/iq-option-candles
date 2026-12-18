@@ -2259,6 +2259,24 @@ DIFERENCA_MINIMA_PADRAO = max(1, min(8, int(
     os.getenv("DIFERENCA_MINIMA", "5")
 )))
 
+# FILTRO DO SITE SEPARADO DO TELEGRAM (18/12/2026)
+# O dono pediu: site e Telegram separados. O Telegram (worker)
+# continua com PONTUACAO_MINIMA / DIFERENCA_MINIMA (6/5).
+# Os painéis do site (aluno abrindo a página) usam este filtro,
+# mais solto (5/4). Motivo: o site olha só 5 pares a cada 3 min e,
+# com 6/5, ficava quase sempre em AGUARDE (os pares davam 5x1).
+# O resto vale igual para os dois: histórico e bloqueio 7+.
+# O placar, a pausa anti-loss e as imagens do grupo contam só os
+# sinais do grupo (avisado_tg = 1); este filtro não mexe neles.
+# Para mudar sem mexer no código: PONTUACAO_MINIMA_SITE e
+# DIFERENCA_MINIMA_SITE no Render.
+PONTUACAO_MINIMA_SITE = max(1, min(8, int(
+    os.getenv("PONTUACAO_MINIMA_SITE", "5")
+)))
+DIFERENCA_MINIMA_SITE = max(1, min(8, int(
+    os.getenv("DIFERENCA_MINIMA_SITE", "4")
+)))
+
 # Não manda sinal com diferença de 7+ pontos ("MUITO FORTE"): no
 # histórico real esses acertaram menos (44%) que os FORTE (51%).
 # BLOQUEAR_MUITO_FORTE=0 no Render volta como era antes.
@@ -4796,9 +4814,13 @@ def analisar_sinal(candles, par=None, tf=None):
 
     # Definidos lá em cima, perto das outras configurações,
     # para poderem ser ajustados pelo Render sem mexer aqui.
-    PONTUACAO_MINIMA = PONTUACAO_MINIMA_PADRAO
-
-    DIFERENCA_MINIMA = DIFERENCA_MINIMA_PADRAO
+    # Worker (Telegram) usa o filtro do grupo; o site, o dele.
+    if _chamada_do_worker():
+        PONTUACAO_MINIMA = PONTUACAO_MINIMA_PADRAO
+        DIFERENCA_MINIMA = DIFERENCA_MINIMA_PADRAO
+    else:
+        PONTUACAO_MINIMA = PONTUACAO_MINIMA_SITE
+        DIFERENCA_MINIMA = DIFERENCA_MINIMA_SITE
 
     # --------------------------------------------------------
     # DECISÃO TÉCNICA (base, sem histórico)
