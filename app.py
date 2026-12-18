@@ -11536,6 +11536,181 @@ try:
 except Exception as _erro_mt4:
     print("MT4: não carregou —", _erro_mt4)
 
+
+# ============================================================
+# MENSAGEM COM BOTÃO (ex.: comprar o curso) — /admin/botao
+# ============================================================
+# 18/12/2026, pedido do dono: um botão no Telegram que abre a página
+# de compra do curso, como os canais que têm "🎁 R$5.000 BÔNUS" na
+# mensagem fixada. O app do Telegram não cria botão; só bot cria.
+#
+# Esta página (com a senha ADMIN_SENHA) deixa o dono escrever a
+# mensagem, o texto do botão e o link, escolher o grupo (pago, grátis
+# ou os dois) e, se quiser, FIXAR. O bot precisa ser administrador do
+# grupo com permissão de "Fixar mensagens".
+#
+# A mensagem vai como texto simples (sem HTML), para nenhum < ou &
+# do texto fazer o Telegram recusar. O formulário leva um código do
+# dia (tirado da ADMIN_SENHA), para outro site não conseguir postar
+# usando a senha que o navegador já guardou.
+
+def _codigo_form_botao():
+    dia = datetime.now(FUSO_BR).strftime("%Y-%m-%d")
+    return hmac.new(ADMIN_SENHA.encode(), ("botao|" + dia).encode(), "sha256").hexdigest()[:32]
+
+
+def _pagina_botao(aviso=""):
+    import html as _h
+
+    grupos = []
+    if TELEGRAM_CHAT_ID:
+        grupos.append(("pago", "Grupo pago (VIP)"))
+    if TELEGRAM_CHAT_ID_GRATIS:
+        grupos.append(("gratis", "Grupo grátis"))
+    if len(grupos) == 2:
+        grupos.append(("os_dois", "Os dois grupos"))
+
+    opcoes = "".join(
+        f"<label class='op'><input type='radio' name='grupo' value='{v}'"
+        f"{' checked' if i == 0 else ''}> {_h.escape(n)}</label>"
+        for i, (v, n) in enumerate(grupos)
+    ) or "<p class='erro'>Nenhum grupo configurado no Render.</p>"
+
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mensagem com botão</title>
+<style>
+ body{{font-family:system-ui,Segoe UI,Arial,sans-serif;background:#0f1722;color:#e8eef6;margin:0;padding:18px}}
+ .caixa{{max-width:560px;margin:0 auto;background:#17212f;border:1px solid #2a3a50;border-radius:14px;padding:20px}}
+ h1{{font-size:20px;margin:0 0 4px}} p.sub{{color:#9fb0c6;margin:0 0 16px;font-size:14px}}
+ label.t{{display:block;font-weight:600;margin:14px 0 6px}}
+ input[type=text],input[type=url],textarea{{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #2f4560;background:#0f1722;color:#e8eef6;font-size:15px}}
+ textarea{{min-height:120px;resize:vertical}}
+ .op{{display:block;margin:6px 0}} .linha{{margin-top:14px}}
+ button{{margin-top:18px;width:100%;padding:12px;border:0;border-radius:10px;background:#2f80ed;color:#fff;font-size:16px;font-weight:700;cursor:pointer}}
+ .aviso{{padding:12px;border-radius:10px;margin-bottom:14px;background:#1f3b2b;border:1px solid #2f6b47;white-space:pre-line}}
+ .erro{{background:#3b1f24;border-color:#6b2f3a}}
+ .previa{{margin-top:18px;background:#0f1722;border:1px dashed #2f4560;border-radius:10px;padding:12px}}
+ .previa .msg{{white-space:pre-wrap}} .previa .btn{{margin-top:10px;text-align:center;background:#2b5278;border-radius:8px;padding:9px;font-weight:600}}
+</style></head><body><div class="caixa">
+<h1>📌 Mensagem com botão</h1>
+<p class="sub">O bot manda a mensagem com um botão de link. Ex.: botão para comprar o curso.</p>
+{aviso}
+<form method="post" action="/admin/botao">
+<input type="hidden" name="codigo" value="{_codigo_form_botao()}">
+<label class="t">Grupo</label>{opcoes}
+<label class="t" for="msg">Mensagem</label>
+<textarea id="msg" name="mensagem" maxlength="3500" required placeholder="🎓 Curso Deaf Wisdom Academy&#10;Aprenda a operar com método e gestão.&#10;Vagas abertas!"></textarea>
+<label class="t" for="txt">Texto do botão</label>
+<input id="txt" type="text" name="texto_botao" maxlength="40" required placeholder="🎓 COMPRAR O CURSO">
+<label class="t" for="lnk">Link do botão (abre ao clicar)</label>
+<input id="lnk" type="url" name="link" required placeholder="https://...">
+<label class="op linha"><input type="checkbox" name="fixar" value="1" checked> Fixar a mensagem no grupo</label>
+<div class="previa"><div class="msg" id="pm">(prévia da mensagem)</div><div class="btn" id="pb">(botão)</div></div>
+<button type="submit">Enviar ao Telegram</button>
+</form></div>
+<script>
+ const m=document.getElementById('msg'),t=document.getElementById('txt'),pm=document.getElementById('pm'),pb=document.getElementById('pb');
+ function atual(){{pm.textContent=m.value||'(prévia da mensagem)';pb.textContent=(t.value||'(botão)')+' ↗';}}
+ m.addEventListener('input',atual);t.addEventListener('input',atual);
+</script></body></html>"""
+
+
+@app.route("/admin/botao", methods=["GET", "POST"])
+def admin_botao():
+
+    bloqueio = _exigir_admin()
+    if bloqueio:
+        return bloqueio
+
+    import html as _h
+
+    if request.method == "GET":
+        return Response(_pagina_botao(), mimetype="text/html")
+
+    def _voltar(texto, erro=True):
+        classe = "aviso erro" if erro else "aviso"
+        return Response(
+            _pagina_botao(f"<div class='{classe}'>{_h.escape(texto)}</div>"),
+            mimetype="text/html",
+        )
+
+    codigo = request.form.get("codigo", "")
+    if not hmac.compare_digest(codigo.encode(), _codigo_form_botao().encode()):
+        return _voltar("A página ficou velha. Abra de novo e envie outra vez.")
+
+    mensagem = (request.form.get("mensagem") or "").strip()
+    texto_botao = (request.form.get("texto_botao") or "").strip()
+    link = (request.form.get("link") or "").strip()
+    fixar = request.form.get("fixar") == "1"
+    grupo = request.form.get("grupo") or ""
+
+    if not mensagem or len(mensagem) > 3500:
+        return _voltar("Escreva a mensagem (até 3500 letras).")
+    if not texto_botao or len(texto_botao) > 40:
+        return _voltar("Escreva o texto do botão (até 40 letras).")
+    if not link.lower().startswith(("https://", "http://")) or any(c.isspace() for c in link):
+        return _voltar("O link precisa começar com https:// e não pode ter espaço.")
+
+    destinos = []
+    if grupo in ("pago", "os_dois") and TELEGRAM_CHAT_ID:
+        destinos.append(("Grupo pago", TELEGRAM_CHAT_ID))
+    if grupo in ("gratis", "os_dois") and TELEGRAM_CHAT_ID_GRATIS:
+        destinos.append(("Grupo grátis", TELEGRAM_CHAT_ID_GRATIS))
+    if not destinos or not TELEGRAM_BOT_TOKEN:
+        return _voltar("Grupo não configurado no Render.")
+
+    linhas = []
+    tudo_ok = True
+
+    for nome, chat in destinos:
+
+        estado, dados = _post_telegram(
+            "sendMessage",
+            tentativas=2,
+            json={
+                "chat_id": chat,
+                "text": mensagem,
+                "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": [[{"text": texto_botao, "url": link}]]},
+            },
+        )
+
+        if estado != ENVIADO:
+            tudo_ok = False
+            linhas.append(f"❌ {nome}: não foi ({estado}). Confira o link e se o bot está no grupo.")
+            continue
+
+        texto = f"✅ {nome}: mensagem com botão enviada."
+
+        if fixar:
+            try:
+                id_msg = int(dados["result"]["message_id"])
+            except Exception:
+                id_msg = None
+
+            estado_fixar = FALHOU
+            if id_msg:
+                estado_fixar, _ = _post_telegram(
+                    "pinChatMessage",
+                    tentativas=2,
+                    json={"chat_id": chat, "message_id": id_msg, "disable_notification": True},
+                )
+
+            if estado_fixar == ENVIADO:
+                texto += " 📌 Fixada."
+            else:
+                tudo_ok = False
+                texto += " ⚠️ Não fixou: dê ao bot a permissão \"Fixar mensagens\" e fixe à mão."
+
+        linhas.append(texto)
+
+    print("BOTAO:", " | ".join(linhas))
+
+    return _voltar("\n".join(linhas), erro=not tudo_ok)
+
+
 if __name__ == "__main__":
 
     porta = int(
