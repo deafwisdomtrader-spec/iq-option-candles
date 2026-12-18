@@ -567,6 +567,99 @@ GRATIS_ESPERA_RESUMO = 600
 _gratis = {}
 _gratis_lock = threading.Lock()
 
+# ------------------------------------------------------------
+# A LISTA FICA NO BANCO (18/12/2026)
+# ------------------------------------------------------------
+# Antes a lista vivia só na memória. Cada reinício do Render no meio
+# de uma lista zerava a conta: o grupo grátis ganhava o título
+# "LISTA DA MANHÃ" de novo e mais 5 sinais, e os resultados dos
+# sinais de antes do reinício não saíam.
+#
+# Agora cada mudança na lista é gravada na tabela gratis_listas, e
+# depois de um reinício a lista é lida de volta na primeira vez que
+# for usada. Tudo com _gratis_lock na mão (o banco depois: sempre
+# nesta ordem, para não travar). Se o banco falhar, segue como antes,
+# só na memória.
+
+_gratis_carregado = False
+
+
+def _gratis_para_texto(lista):
+    return json.dumps({
+        "inicio": int(lista["inicio"]),
+        "hora": int(lista["hora"]),
+        "sinais": [list(s) for s in lista["sinais"]],
+        "resultados": [[list(k), [v[0], int(v[1] or 0)]] for k, v in lista["resultados"].items()],
+        "resumo": bool(lista["resumo"]),
+    })
+
+
+def _gratis_de_texto(texto):
+    d = json.loads(texto)
+    return {
+        "inicio": int(d["inicio"]),
+        "hora": int(d["hora"]),
+        "sinais": [(str(p), int(e), str(s)) for p, e, s in d.get("sinais", [])],
+        "resultados": {
+            (str(k[0]), int(k[1]), str(k[2])): (v[0], int(v[1] or 0))
+            for k, v in d.get("resultados", [])
+        },
+        "resumo": bool(d.get("resumo")),
+    }
+
+
+def _gratis_carregar():
+    """Lê do banco as listas dos últimos 2 dias. Chamar com _gratis_lock."""
+
+    global _gratis_carregado
+
+    if _gratis_carregado or not _DB_PRONTO:
+        return
+
+    try:
+        limite = int(time.time()) - 2 * 86400
+        with _db_lock:
+            conexao = _conectar_db()
+            linhas = conexao.execute(
+                "SELECT chave, dados FROM gratis_listas WHERE atualizado_em >= ?",
+                (limite,),
+            ).fetchall()
+            conexao.close()
+    except Exception as erro:
+        print("GRATIS: listas não lidas do banco —", str(erro)[:120])
+        return
+
+    _gratis_carregado = True
+
+    for linha in linhas:
+        try:
+            _gratis.setdefault(str(linha["chave"]), _gratis_de_texto(linha["dados"]))
+        except Exception:
+            continue
+
+
+def _gratis_salvar(chave_j):
+    """Grava a lista no banco. Chamar com _gratis_lock."""
+
+    lista = _gratis.get(chave_j)
+
+    if lista is None or not _DB_PRONTO:
+        return
+
+    try:
+        texto = _gratis_para_texto(lista)
+        with _db_lock:
+            conexao = _conectar_db()
+            conexao.execute(
+                "INSERT OR REPLACE INTO gratis_listas (chave, dados, atualizado_em) "
+                "VALUES (?, ?, ?)",
+                (str(chave_j), texto, int(time.time())),
+            )
+            conexao.commit()
+            conexao.close()
+    except Exception as erro:
+        print("GRATIS: lista não salva no banco —", str(erro)[:120])
+
 
 def _nome_lista(hora):
     if hora < 12:
@@ -619,6 +712,8 @@ def gratis_ao_enviar_sinal(par, analise):
 
     with _gratis_lock:
 
+        _gratis_carregar()
+
         lista = _gratis.setdefault(chave_j, {
             "inicio": inicio_ts,
             "hora": hora,
@@ -635,6 +730,7 @@ def gratis_ao_enviar_sinal(par, analise):
 
         lista["sinais"].append(chave_s)
         numero = len(lista["sinais"])
+        _gratis_salvar(chave_j)
 
     nome = _nome_lista(hora)
     dia = datetime.fromtimestamp(inicio_ts, tz=FUSO_BR).strftime("%d/%m")
@@ -689,6 +785,8 @@ def gratis_copiar_sinal_mt4(par, entrada_em, sinal, caption, imagem):
 
     with _gratis_lock:
 
+        _gratis_carregar()
+
         lista = _gratis.setdefault(chave_j, {
             "inicio": inicio_ts,
             "hora": hora,
@@ -702,6 +800,7 @@ def gratis_copiar_sinal_mt4(par, entrada_em, sinal, caption, imagem):
 
         lista["sinais"].append(chave_s)
         numero = len(lista["sinais"])
+        _gratis_salvar(chave_j)
 
     nome = _nome_lista(hora)
     dia = datetime.fromtimestamp(inicio_ts, tz=FUSO_BR).strftime("%d/%m")
@@ -732,6 +831,7 @@ def gratis_copiar_sinal_mt4(par, entrada_em, sinal, caption, imagem):
                 lista["sinais"].remove(chave_s)
             except ValueError:
                 pass
+            _gratis_salvar(chave_j)
 
     return bool(foi)
 
@@ -746,10 +846,12 @@ def gratis_ao_enviar_resultado(par, entrada_em, sinal, final, etapa, imagem, cap
     alvo = None
 
     with _gratis_lock:
+        _gratis_carregar()
         for chave_j, lista in _gratis.items():
             if chave_s in lista["sinais"] and chave_s not in lista["resultados"]:
                 lista["resultados"][chave_s] = (final, int(etapa or 0))
                 alvo = chave_j
+                _gratis_salvar(chave_j)
                 break
 
     if not alvo:
@@ -766,6 +868,8 @@ def _gratis_talvez_resumo(chave_j):
     agora = time.time()
 
     with _gratis_lock:
+
+        _gratis_carregar()
 
         lista = _gratis.get(chave_j)
 
@@ -784,6 +888,7 @@ def _gratis_talvez_resumo(chave_j):
             return
 
         lista["resumo"] = True
+        _gratis_salvar(chave_j)
         sinais = list(lista["sinais"])
         resultados = dict(lista["resultados"])
         hora = lista["hora"]
@@ -831,13 +936,31 @@ def gratis_fechar_listas():
     if not TELEGRAM_CHAT_ID_GRATIS:
         return
 
-    for chave in list(_gratis.keys()):
+    with _gratis_lock:
+        _gratis_carregar()
+        chaves = list(_gratis.keys())
+
+    for chave in chaves:
         _gratis_talvez_resumo(chave)
 
     limite = time.time() - 2 * 86400
     with _gratis_lock:
         for chave in [c for c, l in _gratis.items() if l["inicio"] < limite]:
             _gratis.pop(chave, None)
+
+    # Limpa do banco as listas velhas (uma linha por lista, é pouco).
+    if _DB_PRONTO:
+        try:
+            with _db_lock:
+                conexao = _conectar_db()
+                conexao.execute(
+                    "DELETE FROM gratis_listas WHERE atualizado_em < ?",
+                    (int(limite),),
+                )
+                conexao.commit()
+                conexao.close()
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------
@@ -2549,6 +2672,20 @@ def iniciar_db():
                     etapa           INTEGER,
                     criado_em       INTEGER,
                     PRIMARY KEY (par, entrada_em, indicador)
+                )
+            """)
+
+            # ------------------------------------------------------
+            # LISTAS DO GRUPO GRÁTIS (18/12/2026)
+            # ------------------------------------------------------
+            # Uma linha por lista ("AAAA-MM-DD|09"), com os sinais e
+            # resultados em JSON. Assim um reinício no meio da lista
+            # não zera a conta de 5.
+            conexao.execute("""
+                CREATE TABLE IF NOT EXISTS gratis_listas (
+                    chave         TEXT PRIMARY KEY,
+                    dados         TEXT NOT NULL,
+                    atualizado_em INTEGER
                 )
             """)
 
