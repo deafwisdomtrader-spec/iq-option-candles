@@ -6295,6 +6295,229 @@ def teste_forex():
 
 
 # ============================================================
+# TESTE SILENCIOSO — CONTRA O PREÇO ESTICADO (não manda nada)
+# ============================================================
+#
+# Teste de 29/12/2026 com 14 pares do Forex, M1, 280 mil velas. O robô
+# entra A FAVOR do movimento e acertou 49% na primeira entrada. Estas
+# regras entram CONTRA o preço que já andou demais. Foram melhores no
+# passado, mas testei quase 1.900 jeitos e alguns passam por sorte.
+# Por isso: 2 semanas contando AO VIVO antes de virar sinal.
+#
+#   rsi       : RSI(14) acima de 75 -> PUT; abaixo de 25 -> CALL.
+#   rsi_manha : a mesma regra, das 6h às 12h, com as médias 21 e 50
+#               separadas (mais de 1,5 vela média).
+#   cinco     : 5 velas da mesma cor, a última com pavio de mais de 40%
+#               no lado de trás do movimento, longe da média 21 -> CONTRA.
+#
+# A entrada é a mesma do grupo: 1 vela de aviso, depois a entrada, o G1
+# e o G2. Empate do payout 86% na primeira entrada = 53,8%.
+#
+# Só CONTA, com as velas reais da corretora, e só quando alguém abre a
+# página. Não grava, não manda no Telegram, não muda nenhum sinal.
+# Reiniciar o robô não perde nada: a conta é refeita desde o começo.
+# Uso: /teste-silencioso   (ou /teste-silencioso?json=1)
+# ============================================================
+
+SILENCIOSO_INICIO = 1798599600   # 30/12/2026 00:00 (Brasília)
+SILENCIOSO_FIM = SILENCIOSO_INICIO + 14 * 86400   # até 12/01/2027, 23:59
+SILENCIOSO_META = 53.8
+SILENCIOSO_MINIMO = 300
+SILENCIOSO_PARES = [
+    "EURUSD", "GBPUSD", "USDCAD", "USDCHF", "EURCHF", "CADJPY", "NZDUSD",
+    "USDJPY", "EURJPY", "AUDUSD", "AUDJPY", "EURCAD", "EURAUD", "GBPAUD",
+]
+SILENCIOSO_NOMES = {
+    "rsi": "Preço muito esticado (RSI): entra contra",
+    "rsi_manha": "Preço esticado de manhã (6h às 12h): entra contra",
+    "cinco": "5 velas iguais com pavio: entra contra",
+}
+_silencioso_cache = {"quando": 0, "dados": None, "rodando": False}
+_lock_silencioso = threading.Lock()
+
+
+def _silencioso_vazio():
+    return {"sinais": 0, "win": 0, "loss": 0, "empate": 0, "win_g2": 0, "loss_g2": 0}
+
+
+def _avaliar_silencioso(velas, inicio, fim):
+    n = len(velas)
+    conta = {k: _silencioso_vazio() for k in SILENCIOSO_NOMES}
+    if n < 110:
+        return conta
+
+    t = [int(v[0]) for v in velas]
+    o = [v[1] for v in velas]; c = [v[2] for v in velas]
+    lo = [v[3] for v in velas]; hi = [v[4] for v in velas]
+    cor = [(1 if c[i] > o[i] else -1 if c[i] < o[i] else 0) for i in range(n)]
+
+    # RSI corrido, só para achar rápido os candidatos (leve para o robô).
+    # O valor que decide é o calcular_rsi do robô, com 99 velas.
+    aprox = [50.0] * n
+    ganho = perda = 0.0
+    for i in range(1, n):
+        dif = c[i] - c[i - 1]
+        ganho = (ganho * 13 + (dif if dif > 0 else 0)) / 14
+        perda = (perda * 13 + (-dif if dif < 0 else 0)) / 14
+        soma = ganho + perda
+        aprox[i] = 100 * ganho / soma if soma > 0 else 50.0
+
+    for i in range(100, n - 5):
+
+        if not (inicio <= t[i + 2] < fim) or t[i + 4] - t[i - 98] > 104 * 60:
+            continue
+
+        esticado = aprox[i] > 72 or aprox[i] < 28
+        s = cor[i]
+        cinco = s != 0 and cor[i - 1] == cor[i - 2] == cor[i - 3] == cor[i - 4] == s
+
+        if not esticado and not cinco:
+            continue
+
+        faixa = sum(hi[k] - lo[k] for k in range(i - 13, i + 1)) / 14.0
+        if faixa <= 0:
+            continue
+
+        fech = c[i - 98:i + 1]
+        ema21 = calcular_ema(fech, 21)
+        apostas = {}
+
+        if esticado:
+            rsi = calcular_rsi(fech, 14)
+            aposta = -1 if rsi > 75 else 1 if rsi < 25 else 0
+            if aposta:
+                apostas["rsi"] = aposta
+                hora = datetime.fromtimestamp(t[i], tz=FUSO_BR).hour
+                if 6 <= hora < 12 and abs(ema21 - calcular_ema(fech, 50)) > 1.5 * faixa:
+                    apostas["rsi_manha"] = aposta
+
+        if cinco:
+            pavio = (min(o[i], c[i]) - lo[i]) if s > 0 else (hi[i] - max(o[i], c[i]))
+            if pavio > 0.4 * (hi[i] - lo[i]) and abs(c[i] - ema21) > 2 * faixa:
+                apostas["cinco"] = -s
+
+        for nome, aposta in apostas.items():
+            k = conta[nome]
+            k["sinais"] += 1
+            if cor[i + 2] == 0:
+                k["empate"] += 1
+                continue
+            k["win" if cor[i + 2] == aposta else "loss"] += 1
+            ganhou = aposta in (cor[i + 2], cor[i + 3], cor[i + 4])
+            k["win_g2" if ganhou else "loss_g2"] += 1
+
+    return conta
+
+
+def _calcular_silencioso():
+    try:
+        quantas = int((time.time() - SILENCIOSO_INICIO) / 60) + 160
+        quantas = max(200, min(20000, quantas))
+        iq = conectar_com_timeout()
+        soma = {k: _silencioso_vazio() for k in SILENCIOSO_NOMES}
+        faltou = []
+
+        for par in SILENCIOSO_PARES:
+            try:
+                futuro = _executor_candles.submit(_buscar_velas_antigas, iq, par, quantas)
+                r = _avaliar_silencioso(futuro.result(timeout=60), SILENCIOSO_INICIO, SILENCIOSO_FIM)
+            except Exception:
+                faltou.append(par)
+                continue
+            for k in soma:
+                for x in soma[k]:
+                    soma[k][x] += r[k][x]
+            time.sleep(1)   # deixa o robô do grupo passar na frente
+
+        regras = []
+        for k, s in soma.items():
+            dec = s["win"] + s["loss"]
+            decg = s["win_g2"] + s["loss_g2"]
+            taxa = round(100 * s["win"] / dec, 1) if dec else None
+            if dec < SILENCIOSO_MINIMO:
+                situacao = "Contando... ainda tem poucos sinais"
+            elif taxa > SILENCIOSO_META:
+                situacao = "Acima da meta até agora"
+            else:
+                situacao = "Abaixo da meta até agora"
+            regras.append(dict(
+                s, regra=k, nome=SILENCIOSO_NOMES[k], taxa=taxa,
+                taxa_g2=round(100 * s["win_g2"] / decg, 1) if decg else None,
+                situacao=situacao,
+            ))
+
+        _silencioso_cache["dados"] = {
+            "ok": True,
+            "regras": regras,
+            "pares_sem_velas": faltou,
+            "terminou": time.time() >= SILENCIOSO_FIM,
+            "atualizado_em": datetime.now(FUSO_BR).strftime("%d/%m/%Y %H:%M"),
+            "aviso": "Só conta. Não manda sinal e não mexe no grupo.",
+        }
+        _silencioso_cache["quando"] = time.time()
+    except Exception as erro:
+        _silencioso_cache["dados"] = {"ok": False, "erro": str(erro)[:200]}
+        _silencioso_cache["quando"] = time.time() - 1740   # tenta de novo em 1 min
+    finally:
+        _silencioso_cache["rodando"] = False
+
+
+def _pagina_silencioso(dados, rodando):
+    def numero(v):
+        return "–" if v is None else str(v).replace(".", ",") + "%"
+
+    corpo = ""
+    if time.time() < SILENCIOSO_INICIO:
+        corpo = "<p>O teste começa em 30/12/2026, às 00:00.</p>"
+    elif not dados:
+        corpo = "<p>Fazendo a conta. Espere 1 ou 2 minutos; a página atualiza sozinha.</p>"
+    elif not dados.get("ok"):
+        corpo = "<p>Não consegui pegar as velas agora. Abra de novo em 1 minuto.</p>"
+    else:
+        for r in dados["regras"]:
+            corpo += (
+                "<section><h2>" + r["nome"] + "</h2><b class=t>" + numero(r["taxa"]) + "</b>"
+                "<p>na primeira entrada (meta: mais de 53,8%)</p>"
+                "<p>" + str(r["win"]) + " WIN · " + str(r["loss"]) + " LOSS · "
+                + str(r["empate"]) + " empates</p>"
+                "<p>Até o G2: " + numero(r["taxa_g2"]) + "</p><p><b>" + r["situacao"] + "</b></p></section>"
+            )
+        corpo += "<p>Conta feita em " + dados["atualizado_em"] + ".</p>"
+        if dados["pares_sem_velas"]:
+            corpo += "<p>Pares sem velas agora: " + ", ".join(dados["pares_sem_velas"]) + ".</p>"
+
+    return (
+        "<!doctype html><html lang=pt-BR><head><meta charset=utf-8>"
+        "<meta name=viewport content='width=device-width,initial-scale=1'>"
+        + ("<meta http-equiv=refresh content=20>" if rodando else "")
+        + "<meta name=robots content=noindex><title>Teste silencioso</title><style>"
+        "body{margin:0;background:#07142e;color:#fff;font:17px/1.45 Arial,sans-serif}"
+        "main{max-width:720px;margin:auto;padding:24px 16px}h1{font-size:26px;margin:0 0 6px}"
+        "section{background:#0A4DFF;border-radius:16px;padding:16px 18px;margin:14px 0}"
+        "h2{font-size:18px;margin:0}p{margin:5px 0}.t{font-size:40px}</style></head><body><main>"
+        "<h1>Teste silencioso do Forex</h1>"
+        "<p>De 30/12/2026 a 12/01/2027. Nada daqui vai para o grupo.</p>"
+        + corpo + "</main></body></html>"
+    )
+
+
+@app.get("/teste-silencioso")
+def teste_silencioso():
+
+    with _lock_silencioso:
+        velho = time.time() - _silencioso_cache["quando"] >= 1800
+        if velho and not _silencioso_cache["rodando"] and time.time() >= SILENCIOSO_INICIO:
+            _silencioso_cache["rodando"] = True
+            threading.Thread(target=_calcular_silencioso, daemon=True).start()
+
+    dados, rodando = _silencioso_cache["dados"], _silencioso_cache["rodando"]
+
+    if request.args.get("json") == "1":
+        return jsonify(dict(dados or {"ok": True, "regras": []}, atualizando_agora=rodando))
+    return Response(_pagina_silencioso(dados, rodando), mimetype="text/html")
+
+
+# ============================================================
 # CONFERIR RESULTADO DE UM SINAL
 # ============================================================
 #
