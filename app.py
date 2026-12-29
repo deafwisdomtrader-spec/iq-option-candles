@@ -1471,8 +1471,10 @@ def _entrada_da_tempo(entrada_em):
 #          ANTI_LOSS_PAUSA_MIN minutos (padrão 5), contados a
 #          partir do fim da sequência que perdeu. Sem aviso.
 #   PAUSA DE 3 LOSS: no 3º, 6º, 9º... LOSS final do dia a pausa é de
-#          ANTI_LOSS_PAUSA_GRANDE_MIN minutos (padrão 15) e o grupo
-#          recebe um aviso com a hora em que os sinais voltam.
+#          5, depois 10, depois 20 minutos, e volta para 5 (roda sem
+#          parar; à meia-noite recomeça do 5). Ideia do dono, 29/12/2026.
+#          O grupo recebe um aviso com a hora em que os sinais voltam.
+#          Para trocar os minutos: ANTI_LOSS_PAUSAS=5,10,20 no Render.
 #          Depois volta normal. A cada quantos LOSS: ANTI_LOSS_A_CADA
 #          (padrão 3). Para desligar: ANTI_LOSS_A_CADA=0.
 #   STOP:  DESLIGADO (padrão 0). Se um dia quiser de volta, coloque
@@ -1485,7 +1487,10 @@ def _entrada_da_tempo(entrada_em):
 
 ANTI_LOSS_PAUSA_MIN = int(os.getenv("ANTI_LOSS_PAUSA_MIN", "5"))
 ANTI_LOSS_A_CADA = int(os.getenv("ANTI_LOSS_A_CADA", "3"))
-ANTI_LOSS_PAUSA_GRANDE_MIN = int(os.getenv("ANTI_LOSS_PAUSA_GRANDE_MIN", "15"))
+ANTI_LOSS_PAUSAS = [
+    int(m) for m in os.getenv("ANTI_LOSS_PAUSAS", "5,10,20").split(",")
+    if m.strip().isdigit() and int(m) > 0
+]
 ANTI_LOSS_STOP_DIA = int(os.getenv("ANTI_LOSS_STOP_DIA", "0"))
 
 _anti_loss_pausa_avisada = 0
@@ -1503,7 +1508,7 @@ def anti_loss_estado():
 
     livre = {"bloqueado": False, "motivo": None, "ate": 0, "loss_hoje": 0, "ultimo_loss": 0}
 
-    tem_grande = ANTI_LOSS_A_CADA > 0 and ANTI_LOSS_PAUSA_GRANDE_MIN > 0
+    tem_grande = ANTI_LOSS_A_CADA > 0 and bool(ANTI_LOSS_PAUSAS)
 
     if (ANTI_LOSS_PAUSA_MIN <= 0 and ANTI_LOSS_STOP_DIA <= 0 and not tem_grande) or not _DB_PRONTO:
         return livre
@@ -1563,9 +1568,15 @@ def anti_loss_estado():
         livre.update(bloqueado=True, motivo="STOP", ate=inicio_dia + 86400)
         return livre
 
-    # O último LOSS foi o 3º, 6º, 9º... do dia? Então a pausa é a grande.
+    # O último LOSS foi o 3º, 6º, 9º... do dia? Então é a pausa da roda:
+    # 3º = 5 min, 6º = 10 min, 9º = 20 min, 12º = 5 min de novo...
     grande = tem_grande and n % ANTI_LOSS_A_CADA == 0
-    minutos = ANTI_LOSS_PAUSA_GRANDE_MIN if grande else ANTI_LOSS_PAUSA_MIN
+    if grande:
+        vez = n // ANTI_LOSS_A_CADA - 1
+        minutos = ANTI_LOSS_PAUSAS[vez % len(ANTI_LOSS_PAUSAS)]
+    else:
+        minutos = ANTI_LOSS_PAUSA_MIN
+    livre["minutos"] = minutos
     livre["ultimo_loss"] = int(linhas[0]["entrada_em"])
 
     if minutos > 0:
@@ -1600,12 +1611,18 @@ def anti_loss_avisar_pausa():
 
     _anti_loss_pausa_avisada = chave
 
-    hora = datetime.fromtimestamp(estado["ate"], tz=FUSO_BR).strftime("%H:%M")
+    # A hora da volta respeita também a espera entre sinais: na pausa de
+    # 5 min, a espera de 10 min acaba um pouco depois.
+    volta = max(
+        estado["ate"],
+        _ultima_entrada_enviada + TELEGRAM_ESPERA_ENTRE_ENTRADAS,
+    )
+    hora = datetime.fromtimestamp(volta, tz=FUSO_BR).strftime("%H:%M")
 
     # 18/12/2026: sem o número de LOSS no aviso (pedido do dono:
     # "cliente vai reclamar"). Só a pausa e a hora da volta.
     texto = (
-        f"⏸ <b>PAUSA DE {ANTI_LOSS_PAUSA_GRANDE_MIN} MINUTOS</b>\n"
+        f"⏸ <b>PAUSA DE {estado['minutos']} MINUTOS</b>\n"
         "────────────\n"
         "Pausa para proteger a banca.\n"
         f"⏰ Os sinais voltam às {hora}.\n"
@@ -6668,7 +6685,7 @@ def resultado_sinal(par):
                         # como sempre foi. A imagem da hora vem A MAIS.
                         enviar_telegram_foto(imagem, caption)
 
-                        # 3º LOSS do dia (6º, 9º...): aviso da pausa de 15 min.
+                        # 3º LOSS do dia (6º, 9º...): aviso da pausa (5, 10 ou 20 min).
                         if resultado_final == "LOSS":
                             try:
                                 anti_loss_avisar_pausa()
@@ -10822,8 +10839,8 @@ def _texto_anti_loss():
         return "erro ao ler"
     regra = (
         "pausa " + str(ANTI_LOSS_PAUSA_MIN) + " min após LOSS · "
-        + (str(ANTI_LOSS_PAUSA_GRANDE_MIN) + " min a cada " + str(ANTI_LOSS_A_CADA)
-           + " LOSS (com aviso) · " if ANTI_LOSS_A_CADA > 0 and ANTI_LOSS_PAUSA_GRANDE_MIN > 0 else "")
+        + ("/".join(str(m) for m in ANTI_LOSS_PAUSAS) + " min a cada " + str(ANTI_LOSS_A_CADA)
+           + " LOSS (com aviso) · " if ANTI_LOSS_A_CADA > 0 and ANTI_LOSS_PAUSAS else "")
         + ("stop com " + str(ANTI_LOSS_STOP_DIA) + " LOSS/dia"
            if ANTI_LOSS_STOP_DIA > 0 else "stop do dia desligado")
     )
